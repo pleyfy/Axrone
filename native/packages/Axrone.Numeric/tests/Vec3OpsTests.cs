@@ -347,11 +347,13 @@ public class Vec3OpsTests
     }
 
     [Fact]
-    public void Shuffle_OutOfRangeIndexYieldsZero()
+    public void Shuffle_OutOfRangeIndexThrows()
     {
         Vec3 v = new(1F, 2F, 3F);
-        AssertComponents(Vec3.Shuffle(v, 3, 0, 1), 0F, 1F, 2F);
-        AssertComponents(Vec3.Shuffle(v, 0, 255, 2), 1F, 0F, 3F);
+        Action badX = () => Vec3.Shuffle(v, 3, 0, 1);
+        badX.Should().Throw<ArgumentOutOfRangeException>();
+        Action badY = () => Vec3.Shuffle(v, 0, 255, 2);
+        badY.Should().Throw<ArgumentOutOfRangeException>();
     }
 
     [Theory]
