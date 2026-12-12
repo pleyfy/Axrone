@@ -481,16 +481,21 @@ public struct Vec4 :
     public static Vec4 CreateScalar(float value) => new(value, 0.0f, 0.0f, 0.0f);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static Vec4 CreateScalarUnsafe(float value) => new(value, 0.0f, 0.0f, 0.0f);
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static unsafe Vec4 Load(float* source) => new(source[0], source[1], source[2], source[3]);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static unsafe Vec4 LoadAligned(float* source) => new(source[0], source[1], source[2], source[3]);
+    public static unsafe Vec4 LoadAligned(float* source)
+    {
+        Vector128<float> wide = Vector128.LoadAligned(source);
+        return new Vec4(wide.GetElement(0), wide.GetElement(1), wide.GetElement(2), wide.GetElement(3));
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static unsafe Vec4 LoadAlignedNonTemporal(float* source) => new(source[0], source[1], source[2], source[3]);
+    public static unsafe Vec4 LoadAlignedNonTemporal(float* source)
+    {
+        Vector128<float> wide = Vector128.LoadAlignedNonTemporal(source);
+        return new Vec4(wide.GetElement(0), wide.GetElement(1), wide.GetElement(2), wide.GetElement(3));
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vec4 LoadUnsafe(ref readonly float source) =>
