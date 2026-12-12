@@ -21,7 +21,7 @@ public class AuditFixTests
     [Fact]
     public void Plane_TryTransform_RoundTripsIdentity()
     {
-        Plane plane = new(new Vec3(1f, 2f, 3f).Normalized(), 4f);
+        Plane plane = new(Vec3.Normalize(new Vec3(1f, 2f, 3f)), 4f);
         Plane.TryTransform(plane, Mat4.Identity, out Plane result).Should().BeTrue();
         result.Normal.X.Should().BeApproximately(plane.Normal.X, 1e-6f);
         result.Normal.Y.Should().BeApproximately(plane.Normal.Y, 1e-6f);
@@ -92,12 +92,12 @@ public class AuditFixTests
     [Fact]
     public void GenerateHarmony_SpanOverload_WritesAndValidates()
     {
-        Span<Rgba128Float> destination = stackalloc Rgba128Float[3];
+        Rgba128Float[] destination = new Rgba128Float[3];
         int written = ColorOps.GenerateHarmony(new Rgba128Float(1f, 0f, 0f, 1f), ColorHarmonyType.Triadic, 5, destination);
         written.Should().Be(3);
         destination[0].Should().Be(new Rgba128Float(1f, 0f, 0f, 1f));
 
-        Action tooSmall = () => ColorOps.GenerateHarmony(new Rgba128Float(1f, 0f, 0f, 1f), ColorHarmonyType.Triadic, 5, destination[..2]);
+        Action tooSmall = () => ColorOps.GenerateHarmony(new Rgba128Float(1f, 0f, 0f, 1f), ColorHarmonyType.Triadic, 5, destination.AsSpan()[..2]);
         tooSmall.Should().Throw<ArgumentException>();
     }
 
@@ -138,7 +138,7 @@ public class AuditFixTests
         AreEqual(new Vec3(1f, 2f, 3f), new Vec3(1f, 2f, 4f)).Should().BeFalse();
 
         static bool AreEqual<T>(T left, T right)
-            where T : IEqualityOperators<T, T, bool> =>
+            where T : System.Numerics.IEqualityOperators<T, T, bool> =>
             left == right;
     }
 }
