@@ -995,15 +995,19 @@ public struct Quat :
     public static Quat Slerp(Quat a, Quat b, float t) =>
         Slerp<ShortestPathPolicy>(a, b, t);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static Quat Slerp<TPathPolicy>(Quat a, Quat b, float t)
         where TPathPolicy : struct, ISlerpPathPolicy
     {
-        float cosHalfTheta = Dot(a, b);
-        Quat target = TPathPolicy.AdjustTarget(b, cosHalfTheta);
-        cosHalfTheta = MathF.Abs(cosHalfTheta);
+        float rawDot = Dot(a, b);
+        Quat target = TPathPolicy.AdjustTarget(b, rawDot);
 
-        if (cosHalfTheta > 0.9995f)
+        // Recompute against the adjusted target and keep the sign: erasing it
+        // with Abs while leaving a DirectPath target unflipped mixes the short
+        // angle with the long-path target and loses unit length.
+        float cosHalfTheta = Dot(a, target);
+
+        if (MathF.Abs(cosHalfTheta) > 0.9995f)
         {
             return Lerp(a, target, t);
         }
