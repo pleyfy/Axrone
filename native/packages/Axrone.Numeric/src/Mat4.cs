@@ -797,7 +797,7 @@ public struct Mat4 :
         return (s0 * c5) - (s1 * c4) + (s2 * c3) + (s3 * c2) - (s4 * c1) + (s5 * c0);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public readonly bool Invert(out Mat4 result)
     {
         float s0 = (M11 * M22) - (M12 * M21);

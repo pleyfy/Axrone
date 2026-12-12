@@ -306,7 +306,7 @@ public struct Mat3 :
         (M12 * ((M21 * M33) - (M23 * M31))) +
         (M13 * ((M21 * M32) - (M22 * M31)));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public readonly bool Invert(out Mat3 result)
     {
         float a11 = (M22 * M33) - (M23 * M32);

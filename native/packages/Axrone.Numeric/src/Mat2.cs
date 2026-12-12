@@ -268,7 +268,7 @@ public struct Mat2 :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public readonly float Determinant() => (M11 * M22) - (M12 * M21);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public readonly bool Invert(out Mat2 result)
     {
         float det = (M11 * M22) - (M12 * M21);
