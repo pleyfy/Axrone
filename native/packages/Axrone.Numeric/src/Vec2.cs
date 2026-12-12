@@ -195,6 +195,12 @@ public readonly struct NormalizationResult2D : IEquatable<NormalizationResult2D>
     public static bool operator !=(NormalizationResult2D left, NormalizationResult2D right) => !left.Equals(right);
 }
 
+/// <remarks>
+/// Fields are intentionally public and mutable (interop ergonomics, matching
+/// <c>System.Numerics</c>). Do not mutate an instance while it is used as a
+/// hash-based collection key: <see cref="GetHashCode"/> reflects the current
+/// field values.
+/// </remarks>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct Vec2 :
     IEquatable<Vec2>,

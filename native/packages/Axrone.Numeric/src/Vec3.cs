@@ -395,6 +395,12 @@ public sealed class Vec3FormattingOptions
     } = "";
 }
 
+/// <remarks>
+/// Fields are intentionally public and mutable (interop ergonomics, matching
+/// <c>System.Numerics</c>). Do not mutate an instance while it is used as a
+/// hash-based collection key: <see cref="GetHashCode"/> reflects the current
+/// field values.
+/// </remarks>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct Vec3 :
     IEquatable<Vec3>,

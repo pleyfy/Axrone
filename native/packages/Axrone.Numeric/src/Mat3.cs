@@ -38,6 +38,12 @@ public interface IMatrixStorage3x3<TSelf>
     bool TryCopyTo(Span<float> destination);
 }
 
+/// <remarks>
+/// Fields are intentionally public and mutable (interop ergonomics, matching
+/// <c>System.Numerics.Matrix4x4</c>). Do not mutate an instance while it is
+/// used as a hash-based collection key: <see cref="GetHashCode"/> reflects
+/// the current field values.
+/// </remarks>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct Mat3 :
     IEquatable<Mat3>,

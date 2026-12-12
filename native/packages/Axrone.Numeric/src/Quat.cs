@@ -233,6 +233,12 @@ public readonly struct NormalizationOutcome : IEquatable<NormalizationOutcome>
     public static bool operator !=(NormalizationOutcome left, NormalizationOutcome right) => !left.Equals(right);
 }
 
+/// <remarks>
+/// Fields are intentionally public and mutable (interop ergonomics, matching
+/// <c>System.Numerics.Quaternion</c>). Do not mutate an instance while it is
+/// used as a hash-based collection key: <see cref="GetHashCode"/> reflects
+/// the current field values.
+/// </remarks>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct Quat :
     IEquatable<Quat>,
