@@ -1,6 +1,7 @@
 namespace Axrone.Numeric;
 
 using System.Buffers;
+using Axrone.Simd;
 
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 public readonly record struct RowIndex : IEquatable<RowIndex>, IComparable<RowIndex>

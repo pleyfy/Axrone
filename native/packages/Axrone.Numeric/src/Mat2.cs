@@ -1,5 +1,6 @@
 namespace Axrone.Numeric;
 
+using Axrone.Simd;
 using System.Buffers;
 
 public interface IReadOnlyMatrix2x2<TSelf>
