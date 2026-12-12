@@ -47,10 +47,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="../Axrone.Simd/Axrone.Simd.csproj" />
-  </ItemGroup>
-
-  <ItemGroup>
     <Compile Remove="tests/**" />
     <Compile Remove="benchmarks/**" />
   </ItemGroup>
