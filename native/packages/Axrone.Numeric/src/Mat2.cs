@@ -273,7 +273,12 @@ public struct Mat2 :
     {
         float det = (M11 * M22) - (M12 * M21);
 
-        if (MathF.Abs(det) <= 1e-30f)
+        // Scale-invariant singularity guard (Hadamard bound in double):
+        // |det| must exceed ~1e-6 of the product of the row lengths.
+        double detD = det;
+        double row0Sq = ((double)M11 * M11) + ((double)M12 * M12);
+        double row1Sq = ((double)M21 * M21) + ((double)M22 * M22);
+        if (!float.IsFinite(det) || (detD * detD) <= (1e-12 * row0Sq * row1Sq))
         {
             result = default;
             return false;

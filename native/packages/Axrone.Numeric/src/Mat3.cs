@@ -315,7 +315,12 @@ public struct Mat3 :
 
         float det = (M11 * a11) + (M12 * a12) + (M13 * a13);
 
-        if (MathF.Abs(det) <= 1e-30f)
+        // Scale-invariant singularity guard (Hadamard bound in double).
+        double detD = det;
+        double row0Sq = ((double)M11 * M11) + ((double)M12 * M12) + ((double)M13 * M13);
+        double row1Sq = ((double)M21 * M21) + ((double)M22 * M22) + ((double)M23 * M23);
+        double row2Sq = ((double)M31 * M31) + ((double)M32 * M32) + ((double)M33 * M33);
+        if (!float.IsFinite(det) || (detD * detD) <= (1e-12 * row0Sq * row1Sq * row2Sq))
         {
             result = default;
             return false;
