@@ -460,14 +460,14 @@ public struct Vec2 :
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static unsafe Vec2 LoadAligned(float* source)
     {
-        Vector64<float> wide = Vector64.LoadAlignedUnsafe(source);
+        Vector64<float> wide = Vector64.LoadAligned(source);
         return new Vec2(wide.GetElement(0), wide.GetElement(1));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static unsafe Vec2 LoadAlignedNonTemporal(float* source)
     {
-        Vector64<float> wide = Vector64.LoadAlignedNonTemporalUnsafe(source);
+        Vector64<float> wide = Vector64.LoadAlignedNonTemporal(source);
         return new Vec2(wide.GetElement(0), wide.GetElement(1));
     }
 

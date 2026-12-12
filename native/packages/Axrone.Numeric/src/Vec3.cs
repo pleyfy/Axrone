@@ -1878,7 +1878,7 @@ public struct Vec3 :
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vec3 Shuffle(Vec3 value, byte x, byte y, byte z) =>
-        new(value[x], value[y], value[z]);
+        new(value[ComponentIndex.From(x)], value[ComponentIndex.From(y)], value[ComponentIndex.From(z)]);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vec3 RotateX(Vec3 vector, float angleRadians)
