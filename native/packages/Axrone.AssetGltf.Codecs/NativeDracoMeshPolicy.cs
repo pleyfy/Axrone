@@ -6,21 +6,22 @@ namespace Axrone.AssetGltf.Codecs;
 
 /// <summary>
 /// Native Draco mesh decoder policy for <c>KHR_draco_mesh_compression</c>.
-/// Backed by the official google/draco C++ sources (Apache-2.0) through a thin
-/// C ABI bridge built per RID from <c>native/extern/draco-bridge</c>.
+/// Backed by the <c>draco_aot</c> C++ bridge over the official google/draco
+/// sources (Apache-2.0), built per RID from <c>native/extern/draco-bridge</c>.
 /// Behaves like <see cref="NoDracoCompressionPolicy"/> when the native library
-/// for the current RID is absent, so the core importer keeps working.
+/// for the current RID is absent or ABI-incompatible, so the core importer
+/// keeps working.
 /// </summary>
 public readonly struct NativeDracoMeshPolicy : IDracoMeshPolicy
 {
     /// <summary>
-    /// Whether the RID-specific native library is present, so a required
-    /// <c>KHR_draco_mesh_compression</c> payload can actually be decoded.
+    /// Whether the RID-specific native library is present and ABI-compatible,
+    /// so a required <c>KHR_draco_mesh_compression</c> payload can be decoded.
     /// </summary>
-    public static bool IsSupported => NativeDracoInterop.IsNativeLibraryAvailable;
+    public static bool IsSupported => DracoAotInterop.IsAvailable && DracoAotInterop.IsAbiCompatible;
 
     /// <summary>Whether the RID-specific native library was found next to the app.</summary>
-    public static bool IsNativeLibraryAvailable => NativeDracoInterop.IsNativeLibraryAvailable;
+    public static bool IsNativeLibraryAvailable => DracoAotInterop.IsAvailable;
 
     /// <inheritdoc/>
     public static unsafe GltfDracoDecodeStatus TryDecodeMesh(
@@ -36,33 +37,48 @@ public readonly struct NativeDracoMeshPolicy : IDracoMeshPolicy
             return GltfDracoDecodeStatus.InvalidData;
         }
 
-        nint handle = 0;
+        if (!IsSupported)
+        {
+            return GltfDracoDecodeStatus.NativeUnavailable;
+        }
+
+        DracoAotDecoder? decoder = null;
         try
         {
-            fixed (byte* data = dracoBytes)
+            if (!DracoAotDecoder.TryCreate(out decoder))
             {
-                if (NativeDracoInterop.Decode(data, (nuint)dracoBytes.Length, out handle) != NativeDracoInterop.Ok ||
-                    handle == 0)
-                {
-                    return GltfDracoDecodeStatus.InvalidData;
-                }
+                return GltfDracoDecodeStatus.NativeUnavailable;
             }
 
-            uint points = NativeDracoInterop.PointCount(handle);
-            uint faces = NativeDracoInterop.FaceCount(handle);
-            if (points == 0 || points > int.MaxValue)
+            DracoAotStatusCode status = decoder.Decode(
+                dracoBytes, DracoAotDecodeOptions.CreateDefault(), out DracoAotGeometryHeader header);
+            if (status != DracoAotStatusCode.Ok)
             {
-                return GltfDracoDecodeStatus.InvalidData;
+                return MapStatus(status);
             }
 
-            int vertexCount = (int)points;
-            int attributeCount = NativeDracoInterop.AttributeCount(handle);
-            if (attributeCount <= 0)
+            if (header.GeometryType != DracoAotGeometryType.TriangularMesh ||
+                header.NumPoints == 0 ||
+                header.NumPoints > int.MaxValue)
             {
                 return GltfDracoDecodeStatus.InvalidData;
             }
 
-            long indexLong = (long)faces * 3;
+            int vertexCount = (int)header.NumPoints;
+            uint attributeCount = header.NumAttributes;
+            if (attributeCount == 0 || attributeCount > 64)
+            {
+                return GltfDracoDecodeStatus.InvalidData;
+            }
+
+            Span<DracoAotAttributeDesc> descs = stackalloc DracoAotAttributeDesc[64];
+            status = decoder.GetAttributes(descs.Slice(0, (int)attributeCount), out uint written);
+            if (status != DracoAotStatusCode.Ok || written != attributeCount)
+            {
+                return MapStatus(status);
+            }
+
+            long indexLong = (long)header.NumFaces * 3;
             if (indexLong > int.MaxValue)
             {
                 return GltfDracoDecodeStatus.InvalidData;
@@ -76,59 +92,67 @@ public readonly struct NativeDracoMeshPolicy : IDracoMeshPolicy
                 return GltfDracoDecodeStatus.LimitExceeded;
             }
 
-            var uniqueIds = new int[attributeCount];
-            var componentCounts = new int[attributeCount];
-            var dataTypes = new GltfDracoAttributeDataType[attributeCount];
-            for (int i = 0; i < attributeCount; i++)
+            for (int i = 0; i < (int)attributeCount; i++)
             {
-                if (NativeDracoInterop.AttributeInfo(
-                        handle, i, out uint uniqueId, out int components, out _, out int dataType) != NativeDracoInterop.Ok ||
-                    components <= 0 ||
-                    components > 4 ||
-                    uniqueId > int.MaxValue)
+                DracoAotAttributeDesc desc = descs[i];
+                if (desc.NumComponents == 0 || desc.NumComponents > 4 || desc.UniqueId > int.MaxValue)
                 {
                     return GltfDracoDecodeStatus.Unsupported;
                 }
 
-                long attributeBytes = (long)vertexCount * components * sizeof(float);
+                long attributeBytes = (long)vertexCount * desc.NumComponents * sizeof(float);
                 if (attributeBytes > limits.MaxDecodedBytes - required)
                 {
                     decodedBytes = required + attributeBytes;
                     return GltfDracoDecodeStatus.LimitExceeded;
                 }
 
-                if ((long)vertexCount * components > int.MaxValue)
+                if ((long)vertexCount * desc.NumComponents > int.MaxValue)
                 {
                     decodedBytes = required + attributeBytes;
                     return GltfDracoDecodeStatus.LimitExceeded;
                 }
 
                 required += attributeBytes;
-                uniqueIds[i] = (int)uniqueId;
-                componentCounts[i] = components;
-                dataTypes[i] = dataType is >= 0 and <= (int)GltfDracoAttributeDataType.Other
-                    ? (GltfDracoAttributeDataType)dataType
-                    : GltfDracoAttributeDataType.Other;
             }
 
-            // Pass 2: allocate and pull the values.
+            // Pass 2: allocate and pull the values through single-pass extraction.
             var attributes = ImmutableDictionary.CreateBuilder<int, float[]>();
             var attributeDataTypes = ImmutableDictionary.CreateBuilder<int, GltfDracoAttributeDataType>();
-            for (int i = 0; i < attributeCount; i++)
+            DracoAotAttributeExtractChannel[] channels = new DracoAotAttributeExtractChannel[1];
+            for (int i = 0; i < (int)attributeCount; i++)
             {
-                int components = componentCounts[i];
+                DracoAotAttributeDesc desc = descs[i];
+                int components = (int)desc.NumComponents;
                 int floatCount = vertexCount * components;
                 float[] values = new float[floatCount];
-                fixed (float* destination = values)
+                channels[0] = new DracoAotAttributeExtractChannel
                 {
-                    if (NativeDracoInterop.AttributeFloats(handle, i, destination, floatCount) != NativeDracoInterop.Ok)
-                    {
-                        return GltfDracoDecodeStatus.Unsupported;
-                    }
+                    AttributeIndex = desc.AttributeIndex,
+                    OutputFormat = DracoAotOutputFormat.Float32,
+                    DstByteOffset = 0,
+                    Flags = 0,
+                };
+
+                fixed (float* destination = values)
+                fixed (DracoAotAttributeExtractChannel* channelPtr = channels)
+                {
+                    DracoAotDirectExtractPlan plan = DracoAotDirectExtractPlan.CreateDefault();
+                    plan.ChannelCount = 1;
+                    plan.Channels = (nint)channelPtr;
+                    plan.VertexDst = (nint)destination;
+                    plan.VertexDstCapacity = (nuint)(values.Length * sizeof(float));
+                    plan.VertexByteStride = (uint)(components * sizeof(float));
+                    status = decoder.ExtractPlan(in plan);
                 }
 
-                attributes[uniqueIds[i]] = values;
-                attributeDataTypes[uniqueIds[i]] = dataTypes[i];
+                if (status != DracoAotStatusCode.Ok)
+                {
+                    return MapStatus(status);
+                }
+
+                attributes[(int)desc.UniqueId] = values;
+                attributeDataTypes[(int)desc.UniqueId] = MapDataType(desc.DataType);
             }
 
             int indexCount = (int)indexLong;
@@ -137,10 +161,16 @@ public readonly struct NativeDracoMeshPolicy : IDracoMeshPolicy
             {
                 fixed (uint* destination = indices)
                 {
-                    if (NativeDracoInterop.FaceIndices(handle, destination, indexCount) != NativeDracoInterop.Ok)
-                    {
-                        return GltfDracoDecodeStatus.InvalidData;
-                    }
+                    DracoAotDirectExtractPlan plan = DracoAotDirectExtractPlan.CreateDefault();
+                    plan.IndexElementSize = sizeof(uint);
+                    plan.IndexDst = (nint)destination;
+                    plan.IndexDstCapacity = (nuint)(indices.Length * sizeof(uint));
+                    status = decoder.ExtractPlan(in plan);
+                }
+
+                if (status != DracoAotStatusCode.Ok)
+                {
+                    return MapStatus(status);
                 }
             }
 
@@ -170,17 +200,29 @@ public readonly struct NativeDracoMeshPolicy : IDracoMeshPolicy
         }
         finally
         {
-            if (handle != 0)
-            {
-                try
-                {
-                    NativeDracoInterop.FreeMesh(handle);
-                }
-                catch (Exception exception) when (exception is not OutOfMemoryException)
-                {
-                    // Best effort: the decode result is already decided.
-                }
-            }
+            decoder?.Dispose();
         }
     }
+
+    private static GltfDracoDecodeStatus MapStatus(DracoAotStatusCode status) => status switch
+    {
+        DracoAotStatusCode.Ok => GltfDracoDecodeStatus.Success,
+        DracoAotStatusCode.UnsupportedGeometryType
+            or DracoAotStatusCode.UnsupportedDataType
+            or DracoAotStatusCode.UnsupportedOutputFormat
+            or DracoAotStatusCode.AttributeNotFound => GltfDracoDecodeStatus.Unsupported,
+        _ => GltfDracoDecodeStatus.InvalidData,
+    };
+
+    private static GltfDracoAttributeDataType MapDataType(DracoAotDataType dataType) => dataType switch
+    {
+        DracoAotDataType.Int8 => GltfDracoAttributeDataType.Int8,
+        DracoAotDataType.UInt8 => GltfDracoAttributeDataType.UInt8,
+        DracoAotDataType.Int16 => GltfDracoAttributeDataType.Int16,
+        DracoAotDataType.UInt16 => GltfDracoAttributeDataType.UInt16,
+        DracoAotDataType.Int32 => GltfDracoAttributeDataType.Int32,
+        DracoAotDataType.UInt32 => GltfDracoAttributeDataType.UInt32,
+        DracoAotDataType.Float32 => GltfDracoAttributeDataType.Float32,
+        _ => GltfDracoAttributeDataType.Other,
+    };
 }
