@@ -87,3 +87,66 @@ elseif(TARGET draco)
 else()
   message(FATAL_ERROR "google/draco did not provide a linkable static target")
 endif()
+
+# draco_aot: header-only C++20 bridge (draco_aot.h) exposing decoder/encoder
+# contexts, a generational geometry store, single-pass direct extraction and
+# a versioned vtable. Built alongside axrone_draco during migration; the C#
+# side switches over once the new interop is verified.
+add_library(draco_aot SHARED draco_aot_bridge.cc)
+target_compile_features(draco_aot PRIVATE cxx_std_23)
+target_compile_definitions(draco_aot PRIVATE DRACO_AOT_BUILD_SHARED)
+target_include_directories(draco_aot PRIVATE
+  "${draco_SOURCE_DIR}/src"
+  "${CMAKE_BINARY_DIR}")
+set_target_properties(draco_aot PROPERTIES
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+  OUTPUT_NAME draco_aot)
+
+if(UNIX AND NOT APPLE)
+  target_link_options(draco_aot PRIVATE "-Wl,--exclude-libs,ALL")
+endif()
+
+if(APPLE)
+  set(DRACO_AOT_EXPORTS "${CMAKE_CURRENT_BINARY_DIR}/draco_aot_exports.txt")
+  file(WRITE "${DRACO_AOT_EXPORTS}"
+    "_draco_aot_get_abi_info\n"
+    "_draco_aot_status_message\n"
+    "_draco_aot_sniff\n"
+    "_draco_aot_decoder_create\n"
+    "_draco_aot_decoder_destroy\n"
+    "_draco_aot_decoder_reset\n"
+    "_draco_aot_decoder_decode\n"
+    "_draco_aot_decoder_decode_direct\n"
+    "_draco_aot_decoder_get_attributes\n"
+    "_draco_aot_decoder_find_attribute\n"
+    "_draco_aot_decoder_find_attribute_by_uid\n"
+    "_draco_aot_decoder_get_transform\n"
+    "_draco_aot_decoder_extract_plan\n"
+    "_draco_aot_decoder_metadata_i32\n"
+    "_draco_aot_decoder_metadata_f64\n"
+    "_draco_aot_decoder_metadata_str\n"
+    "_draco_aot_decoder_metadata_i32_arr\n"
+    "_draco_aot_decoder_metadata_f64_arr\n"
+    "_draco_aot_encoder_create\n"
+    "_draco_aot_encoder_destroy\n"
+    "_draco_aot_encoder_encode\n"
+    "_draco_aot_encoder_encode_into\n"
+    "_draco_aot_store_create\n"
+    "_draco_aot_store_destroy\n"
+    "_draco_aot_store_decode\n"
+    "_draco_aot_store_decode\n"
+    "_draco_aot_store_get_attributes\n"
+    "_draco_aot_store_get_transform\n"
+    "_draco_aot_store_extract_plan\n"
+    "_draco_aot_store_release_geometry\n"
+    "_draco_aot_get_vtable\n")
+  target_link_options(draco_aot PRIVATE
+    "-Wl,-exported_symbols_list,${DRACO_AOT_EXPORTS}")
+endif()
+
+if(TARGET draco_static)
+  target_link_libraries(draco_aot PRIVATE draco_static)
+elseif(TARGET draco)
+  target_link_libraries(draco_aot PRIVATE draco)
+endif()
