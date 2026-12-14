@@ -3521,3 +3521,345 @@ using FnStoreReleaseGeometry = std::int32_t (*)(StoreHandle*, std::uint64_t) noe
 
 }
 
+struct AbiVTable final {
+    std::uint32_t abi_version{kAbiVersion};
+    std::uint32_t struct_size{static_cast<std::uint32_t>(sizeof(AbiVTable))};
+    FnGetAbiInfo get_abi_info{nullptr};
+    FnStatusMessage status_message{nullptr};
+    FnSniff sniff{nullptr};
+    FnDecoderCreate decoder_create{nullptr};
+    FnDecoderDestroy decoder_destroy{nullptr};
+    FnDecoderReset decoder_reset{nullptr};
+    FnDecoderDecode decoder_decode{nullptr};
+    FnDecoderDecodeDirect decoder_decode_direct{nullptr};
+    FnDecoderGetAttributes decoder_get_attributes{nullptr};
+    FnDecoderFindAttribute decoder_find_attribute{nullptr};
+    FnDecoderFindAttributeByUid decoder_find_attribute_by_uid{nullptr};
+    FnDecoderGetTransform decoder_get_transform{nullptr};
+    FnDecoderExtractPlan decoder_extract_plan{nullptr};
+    FnDecoderMetadataI32 decoder_metadata_i32{nullptr};
+    FnDecoderMetadataF64 decoder_metadata_f64{nullptr};
+    FnDecoderMetadataStr decoder_metadata_str{nullptr};
+    FnDecoderMetadataI32Arr decoder_metadata_i32_arr{nullptr};
+    FnDecoderMetadataF64Arr decoder_metadata_f64_arr{nullptr};
+    FnEncoderCreate encoder_create{nullptr};
+    FnEncoderDestroy encoder_destroy{nullptr};
+    FnEncoderEncode encoder_encode{nullptr};
+    FnEncoderEncodeInto encoder_encode_into{nullptr};
+    FnStoreCreate store_create{nullptr};
+    FnStoreDestroy store_destroy{nullptr};
+    FnStoreDecode store_decode{nullptr};
+    FnStoreGetAttributes store_get_attributes{nullptr};
+    FnStoreGetTransform store_get_transform{nullptr};
+    FnStoreExtractPlan store_extract_plan{nullptr};
+    FnStoreReleaseGeometry store_release_geometry{nullptr};
+};
+
+static_assert(std::is_standard_layout_v<AbiVTable> && std::is_trivially_copyable_v<AbiVTable>);
+static_assert(sizeof(AbiVTable) == 8u + 29u * sizeof(void*));
+
+} // namespace draco_aot
+
+extern "C" {
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_get_abi_info(draco_aot::AbiInfo* out_info) noexcept {
+    if (out_info == nullptr) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    *out_info = draco_aot::GeometryStore::abi_info();
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_status_message(
+    std::int32_t code, const char** out_utf8, std::size_t* out_len) noexcept {
+    if (out_utf8 == nullptr) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    const std::string_view sv = draco_aot::status_message(static_cast<draco_aot::StatusCode>(code));
+    *out_utf8 = sv.data();
+    if (out_len != nullptr) {
+        *out_len = sv.size();
+    }
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_sniff(
+    const std::uint8_t* data, std::size_t size, draco_aot::GeometryType* out_type) noexcept {
+    if (out_type == nullptr || (data == nullptr && size != 0u)) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    auto res = draco_aot::DecoderContext::sniff(std::span<const std::uint8_t>{data, size});
+    if (!res) [[unlikely]] {
+        return std::to_underlying(res.error());
+    }
+    *out_type = *res;
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_create(draco_aot::DecoderHandle** out_decoder) noexcept {
+    if (out_decoder == nullptr) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    *out_decoder = nullptr;
+    void* raw = ::operator new(sizeof(draco_aot::DecoderHandle),
+                               std::align_val_t{alignof(draco_aot::DecoderHandle)},
+                               std::nothrow);
+    if (raw == nullptr) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::OutOfMemory);
+    }
+    *out_decoder = std::construct_at(static_cast<draco_aot::DecoderHandle*>(raw));
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_destroy(draco_aot::DecoderHandle* decoder) noexcept {
+    if (decoder == nullptr) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::Ok);
+    }
+    std::destroy_at(decoder);
+    ::operator delete(decoder,
+                      sizeof(draco_aot::DecoderHandle),
+                      std::align_val_t{alignof(draco_aot::DecoderHandle)});
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_reset(draco_aot::DecoderHandle* decoder) noexcept {
+    if (decoder == nullptr) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    decoder->impl.reset();
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_decode(
+    draco_aot::DecoderHandle* decoder,
+    const std::uint8_t* data,
+    std::size_t size,
+    const draco_aot::DecodeOptions* opts_opt,
+    draco_aot::GeometryHeader* out_header) noexcept {
+    if (decoder == nullptr || (data == nullptr && size != 0u)) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    const draco_aot::DecodeOptions opts =
+        (opts_opt != nullptr) ? *opts_opt : draco_aot::DecodeOptions{};
+    auto res = decoder->impl.decode(std::span<const std::uint8_t>{data, size}, opts);
+    if (!res) [[unlikely]] {
+        return std::to_underlying(res.error());
+    }
+    if (out_header != nullptr) {
+        *out_header = *res;
+    }
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_decode_direct(
+    draco_aot::DecoderHandle* decoder,
+    const std::uint8_t* data,
+    std::size_t size,
+    const draco_aot::DecodeOptions* opts_opt,
+    const draco_aot::DirectExtractPlan* plan,
+    draco_aot::GeometryHeader* out_header) noexcept {
+    if (decoder == nullptr || plan == nullptr || (data == nullptr && size != 0u)) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    const draco_aot::DecodeOptions opts =
+        (opts_opt != nullptr) ? *opts_opt : draco_aot::DecodeOptions{};
+    auto res = decoder->impl.decode_direct(std::span<const std::uint8_t>{data, size}, *plan, opts);
+    if (!res) [[unlikely]] {
+        return std::to_underlying(res.error());
+    }
+    if (out_header != nullptr) {
+        *out_header = *res;
+    }
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_get_attributes(
+    draco_aot::DecoderHandle* decoder,
+    draco_aot::AttributeDesc* out_descs,
+    std::uint32_t capacity,
+    std::uint32_t* out_written) noexcept {
+    if (decoder == nullptr || (out_descs == nullptr && capacity != 0u)) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    auto res = decoder->impl.get_attributes(
+        std::span<draco_aot::AttributeDesc>{out_descs, static_cast<std::size_t>(capacity)});
+    if (!res) [[unlikely]] {
+        return std::to_underlying(res.error());
+    }
+    if (out_written != nullptr) {
+        *out_written = *res;
+    }
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_find_attribute(
+    draco_aot::DecoderHandle* decoder,
+    draco_aot::AttributeType type,
+    std::uint32_t occurrence,
+    std::int32_t* out_index) noexcept {
+    if (decoder == nullptr || out_index == nullptr) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    auto res = decoder->impl.find_attribute(type, occurrence);
+    if (!res) [[unlikely]] {
+        return std::to_underlying(res.error());
+    }
+    *out_index = *res;
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_find_attribute_by_uid(
+    draco_aot::DecoderHandle* decoder,
+    std::uint32_t unique_id,
+    std::int32_t* out_index) noexcept {
+    if (decoder == nullptr || out_index == nullptr) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    auto res = decoder->impl.find_attribute_by_unique_id(unique_id);
+    if (!res) [[unlikely]] {
+        return std::to_underlying(res.error());
+    }
+    *out_index = *res;
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_get_transform(
+    draco_aot::DecoderHandle* decoder,
+    std::int32_t attr_index,
+    draco_aot::AttributeTransformInfo* out_info) noexcept {
+    if (decoder == nullptr || out_info == nullptr) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    auto res = decoder->impl.get_attribute_transform(attr_index);
+    if (!res) [[unlikely]] {
+        return std::to_underlying(res.error());
+    }
+    *out_info = *res;
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_extract_plan(
+    draco_aot::DecoderHandle* decoder,
+    const draco_aot::DirectExtractPlan* plan) noexcept {
+    if (decoder == nullptr || plan == nullptr) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    return std::to_underlying(decoder->impl.extract_plan(*plan));
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_metadata_i32(
+    draco_aot::DecoderHandle* decoder,
+    std::int32_t attr_index,
+    const char* key_utf8,
+    std::size_t key_len,
+    std::int32_t* out_val) noexcept {
+    if (decoder == nullptr || key_utf8 == nullptr || out_val == nullptr) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    auto res = decoder->impl.get_metadata_int32(attr_index, std::string_view{key_utf8, key_len});
+    if (!res) [[unlikely]] {
+        return std::to_underlying(res.error());
+    }
+    *out_val = *res;
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_metadata_f64(
+    draco_aot::DecoderHandle* decoder,
+    std::int32_t attr_index,
+    const char* key_utf8,
+    std::size_t key_len,
+    double* out_val) noexcept {
+    if (decoder == nullptr || key_utf8 == nullptr || out_val == nullptr) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    auto res = decoder->impl.get_metadata_f64(attr_index, std::string_view{key_utf8, key_len});
+    if (!res) [[unlikely]] {
+        return std::to_underlying(res.error());
+    }
+    *out_val = *res;
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_metadata_str(
+    draco_aot::DecoderHandle* decoder,
+    std::int32_t attr_index,
+    const char* key_utf8,
+    std::size_t key_len,
+    char* dst,
+    std::size_t dst_cap,
+    std::size_t* out_len) noexcept {
+    if (decoder == nullptr || key_utf8 == nullptr || out_len == nullptr ||
+        (dst == nullptr && dst_cap != 0u)) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    auto res = decoder->impl.get_metadata_string(
+        attr_index, std::string_view{key_utf8, key_len}, std::span<char>{dst, dst_cap});
+    if (!res) [[unlikely]] {
+        return std::to_underlying(res.error());
+    }
+    *out_len = *res;
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_metadata_i32_arr(
+    draco_aot::DecoderHandle* decoder,
+    std::int32_t attr_index,
+    const char* key_utf8,
+    std::size_t key_len,
+    std::int32_t* dst,
+    std::size_t dst_cap,
+    std::size_t* out_count) noexcept {
+    if (decoder == nullptr || key_utf8 == nullptr || out_count == nullptr ||
+        (dst == nullptr && dst_cap != 0u)) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    auto res = decoder->impl.get_metadata_i32_array(
+        attr_index, std::string_view{key_utf8, key_len}, std::span<std::int32_t>{dst, dst_cap});
+    if (!res) [[unlikely]] {
+        return std::to_underlying(res.error());
+    }
+    *out_count = *res;
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
+draco_aot_decoder_metadata_f64_arr(
+    draco_aot::DecoderHandle* decoder,
+    std::int32_t attr_index,
+    const char* key_utf8,
+    std::size_t key_len,
+    double* dst,
+    std::size_t dst_cap,
+    std::size_t* out_count) noexcept {
+    if (decoder == nullptr || key_utf8 == nullptr || out_count == nullptr ||
+        (dst == nullptr && dst_cap != 0u)) [[unlikely]] {
+        return std::to_underlying(draco_aot::StatusCode::NullPointer);
+    }
+    auto res = decoder->impl.get_metadata_f64_array(
+        attr_index, std::string_view{key_utf8, key_len}, std::span<double>{dst, dst_cap});
+    if (!res) [[unlikely]] {
+        return std::to_underlying(res.error());
+    }
+    *out_count = *res;
+    return std::to_underlying(draco_aot::StatusCode::Ok);
+}
+
+DRACO_AOT_C_API_EXPORT DRACO_AOT_C_API_LINKAGE std::int32_t
