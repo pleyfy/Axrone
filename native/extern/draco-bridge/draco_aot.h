@@ -2324,3 +2324,505 @@ DRACO_AOT_ALWAYS_INLINE void emit_channel_vertex(
     return StatusCode::Ok;
 }
 
+class DecodedSlot final {
+public:
+    DecodedSlot() noexcept = default;
+    DecodedSlot(const DecodedSlot&) = delete;
+    DecodedSlot& operator=(const DecodedSlot&) = delete;
+
+    ~DecodedSlot() noexcept {
+        clear();
+    }
+
+    void clear() noexcept {
+        if (mesh_ != nullptr) {
+            std::destroy_at(mesh_);
+            mesh_ = nullptr;
+        }
+        if (pc_ != nullptr) {
+            std::destroy_at(pc_);
+            pc_ = nullptr;
+        }
+        header_ = GeometryHeader{};
+    }
+
+    [[nodiscard]] StatusCode decode_in_place(
+        std::span<const std::uint8_t> encoded,
+        const DecodeOptions& options) noexcept {
+        clear();
+        if (encoded.empty()) [[unlikely]] {
+            return StatusCode::CorruptBitstream;
+        }
+        if (encoded.data() == nullptr) [[unlikely]] {
+            return StatusCode::NullPointer;
+        }
+
+        draco::DecoderBuffer buffer;
+        buffer.Init(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+
+        const auto gtype_or = draco::Decoder::GetEncodedGeometryType(&buffer);
+        if (!gtype_or.ok()) [[unlikely]] {
+            return StatusCode::CorruptBitstream;
+        }
+        const draco::EncodedGeometryType gtype = gtype_or.value();
+        if (gtype != draco::TRIANGULAR_MESH && gtype != draco::POINT_CLOUD) [[unlikely]] {
+            return StatusCode::UnsupportedGeometryType;
+        }
+
+        draco::Decoder decoder;
+        const bool skip_all = (options.flags & kDecodeFlagSkipAllTransforms) != 0u;
+        constexpr std::array<AttributeType, 5u> kAllTypes = {
+            AttributeType::Position,
+            AttributeType::Normal,
+            AttributeType::Color,
+            AttributeType::TexCoord,
+            AttributeType::Generic};
+        for (const AttributeType at : kAllTypes) {
+            if (skip_all || ((options.skip_transform_mask & skip_transform_bit(at)) != 0u)) {
+                decoder.SetSkipAttributeTransform(to_draco_attr(at));
+            }
+        }
+
+        const bool decode_mesh =
+            (gtype == draco::TRIANGULAR_MESH) &&
+            ((options.flags & kDecodeFlagPointCloudOnly) == 0u);
+
+        if (decode_mesh) {
+            mesh_ = std::construct_at(reinterpret_cast<draco::Mesh*>(mesh_storage_));
+            const draco::Status st = decoder.DecodeBufferToGeometry(&buffer, mesh_);
+            if (!st.ok()) [[unlikely]] {
+                clear();
+                return StatusCode::DecodeFailed;
+            }
+            if (mesh_->num_attributes() < 0 ||
+                static_cast<std::uint32_t>(mesh_->num_attributes()) > kMaxAttributes) [[unlikely]] {
+                clear();
+                return StatusCode::DecodeFailed;
+            }
+            header_ = build_geometry_header(*mesh_, mesh_, encoded.size());
+            return StatusCode::Ok;
+        }
+
+        pc_ = std::construct_at(reinterpret_cast<draco::PointCloud*>(pc_storage_));
+        const draco::Status st = decoder.DecodeBufferToGeometry(&buffer, pc_);
+        if (!st.ok()) [[unlikely]] {
+            clear();
+            return StatusCode::DecodeFailed;
+        }
+        if (pc_->num_attributes() < 0 ||
+            static_cast<std::uint32_t>(pc_->num_attributes()) > kMaxAttributes) [[unlikely]] {
+            clear();
+            return StatusCode::DecodeFailed;
+        }
+        header_ = build_geometry_header(*pc_, nullptr, encoded.size());
+        return StatusCode::Ok;
+    }
+
+    [[nodiscard]] bool has_geometry() const noexcept {
+        return mesh_ != nullptr || pc_ != nullptr;
+    }
+
+    [[nodiscard]] const draco::PointCloud* active_cloud() const noexcept {
+        return (mesh_ != nullptr) ? static_cast<const draco::PointCloud*>(mesh_) : pc_;
+    }
+
+    [[nodiscard]] const draco::Mesh* active_mesh() const noexcept {
+        return mesh_;
+    }
+
+    [[nodiscard]] const GeometryHeader& header() const noexcept {
+        return header_;
+    }
+
+private:
+    draco::Mesh* mesh_{nullptr};
+    draco::PointCloud* pc_{nullptr};
+    GeometryHeader header_{};
+    alignas(draco::Mesh) std::byte mesh_storage_[sizeof(draco::Mesh)]{};
+    alignas(draco::PointCloud) std::byte pc_storage_[sizeof(draco::PointCloud)]{};
+};
+
+[[nodiscard]] inline StatusCode execute_direct_extract_plan(
+    const DecodedSlot& slot,
+    const DirectExtractPlan& plan,
+    bool enable_simd) noexcept {
+    if (plan.struct_size != static_cast<std::uint32_t>(sizeof(DirectExtractPlan))) [[unlikely]] {
+        return StatusCode::InvalidArgument;
+    }
+    const draco::PointCloud* const pc = slot.active_cloud();
+    if (pc == nullptr) [[unlikely]] {
+        return StatusCode::NoDecodedGeometry;
+    }
+
+    if (plan.channel_count > 0u) {
+        if (plan.channels == nullptr) [[unlikely]] {
+            return StatusCode::NullPointer;
+        }
+        const StatusCode rc = extract_channels_single_pass(
+            *pc,
+            std::span<const AttributeExtractChannel>{plan.channels, plan.channel_count},
+            plan.vertex_byte_stride,
+            std::span<std::uint8_t>{plan.vertex_dst, plan.vertex_dst_capacity},
+            enable_simd);
+        if (rc != StatusCode::Ok) [[unlikely]] {
+            return rc;
+        }
+    }
+
+    if (plan.index_element_size != 0u) {
+        const draco::Mesh* const mesh = slot.active_mesh();
+        if (mesh == nullptr) [[unlikely]] {
+            return StatusCode::UnsupportedGeometryType;
+        }
+        if (plan.index_element_size == 2u) {
+            if (!is_ptr_aligned(plan.index_dst, alignof(std::uint16_t)) && plan.index_dst != nullptr) [[unlikely]] {
+                return StatusCode::StrideMisaligned;
+            }
+            return extract_mesh_indices_u16(
+                *mesh,
+                std::span<std::uint16_t>{
+                    reinterpret_cast<std::uint16_t*>(plan.index_dst),
+                    plan.index_dst_capacity / sizeof(std::uint16_t)},
+                enable_simd);
+        }
+        if (plan.index_element_size == 4u) {
+            if (!is_ptr_aligned(plan.index_dst, alignof(std::uint32_t)) && plan.index_dst != nullptr) [[unlikely]] {
+                return StatusCode::StrideMisaligned;
+            }
+            return extract_mesh_indices_u32(
+                *mesh,
+                std::span<std::uint32_t>{
+                    reinterpret_cast<std::uint32_t*>(plan.index_dst),
+                    plan.index_dst_capacity / sizeof(std::uint32_t)});
+        }
+        return StatusCode::StrideMisaligned;
+    }
+    return StatusCode::Ok;
+}
+
+DRACO_AOT_MSVC_ALIGN_PUSH
+struct alignas(kCacheLineSize) StoreSlot final {
+    static constexpr std::uint64_t kReadersMask = 0x7FFF'FFFFULL;
+    static constexpr std::uint64_t kAliveBit = 1ULL << 31u;
+    static constexpr std::uint32_t kGenShift = 32u;
+
+    std::atomic<std::uint64_t> state{std::uint64_t{1u} << kGenShift};
+    DecodedSlot* payload{nullptr};
+    std::atomic<std::uint32_t> next_free{0x000F'FFFFu};
+};
+DRACO_AOT_MSVC_ALIGN_POP
+
+class GenerationalSlotTable final {
+public:
+    static constexpr std::uint32_t kChunkShift = 8u;
+    static constexpr std::uint32_t kChunkSize = 1u << kChunkShift;
+    static constexpr std::uint32_t kChunkMask = kChunkSize - 1u;
+    static constexpr std::uint32_t kMaxChunks = 256u;
+    static constexpr std::uint32_t kMaxSlots = kMaxChunks * kChunkSize;
+    static constexpr std::uint32_t kInvalidSlot = 0x000F'FFFFu;
+    static constexpr std::uint64_t kFreeIndexMask = 0x000F'FFFFULL;
+    static constexpr std::uint32_t kFreeTagShift = 20u;
+    static constexpr std::uint64_t kEmptyFreeHead = static_cast<std::uint64_t>(kInvalidSlot);
+
+    class ReadLease final {
+    public:
+        ReadLease() noexcept = default;
+        ReadLease(StoreSlot* slot, const DecodedSlot* ptr) noexcept : slot_(slot), ptr_(ptr) {}
+        ReadLease(const ReadLease&) = delete;
+        ReadLease& operator=(const ReadLease&) = delete;
+
+        ReadLease(ReadLease&& other) noexcept
+            : slot_(std::exchange(other.slot_, nullptr)),
+              ptr_(std::exchange(other.ptr_, nullptr)) {}
+
+        ReadLease& operator=(ReadLease&& other) noexcept {
+            if (this != &other) {
+                release();
+                slot_ = std::exchange(other.slot_, nullptr);
+                ptr_ = std::exchange(other.ptr_, nullptr);
+            }
+            return *this;
+        }
+
+        ~ReadLease() noexcept {
+            release();
+        }
+
+        [[nodiscard]] const DecodedSlot* get() const noexcept { return ptr_; }
+
+    private:
+        void release() noexcept {
+            if (slot_ != nullptr) {
+                slot_->state.fetch_sub(1u, std::memory_order_release);
+                slot_ = nullptr;
+                ptr_ = nullptr;
+            }
+        }
+
+        StoreSlot* slot_{nullptr};
+        const DecodedSlot* ptr_{nullptr};
+    };
+
+    using ReclaimFn = void (*)(DecodedSlot* payload, void* ctx) noexcept;
+
+    GenerationalSlotTable() noexcept = default;
+    GenerationalSlotTable(const GenerationalSlotTable&) = delete;
+    GenerationalSlotTable& operator=(const GenerationalSlotTable&) = delete;
+
+    GenerationalSlotTable(GenerationalSlotTable&& other) noexcept {
+        move_from(other);
+    }
+
+    GenerationalSlotTable& operator=(GenerationalSlotTable&& other) noexcept {
+        if (this != &other) {
+            release_chunks();
+            move_from(other);
+        }
+        return *this;
+    }
+
+    ~GenerationalSlotTable() noexcept {
+        release_chunks();
+    }
+
+    [[nodiscard]] std::expected<std::uint64_t, StatusCode> insert(DecodedSlot* payload) noexcept {
+        assert(payload != nullptr);
+        std::uint32_t idx = kInvalidSlot;
+        StoreSlot* slot = nullptr;
+        if (const StatusCode rc = acquire_free_slot(idx, slot); rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        const std::uint64_t dormant = slot->state.load(std::memory_order_relaxed);
+        const auto gen = static_cast<std::uint32_t>(dormant >> StoreSlot::kGenShift);
+        slot->payload = payload;
+        slot->state.store(
+            (static_cast<std::uint64_t>(gen) << StoreSlot::kGenShift) | StoreSlot::kAliveBit,
+            std::memory_order_release);
+        return encode_handle(idx, gen);
+    }
+
+    [[nodiscard]] std::expected<ReadLease, StatusCode> acquire_read(std::uint64_t bits) const noexcept {
+        std::uint32_t idx = 0u;
+        std::uint32_t gen = 0u;
+        if (!decode_handle(bits, idx, gen)) [[unlikely]] {
+            return std::unexpected(StatusCode::InvalidHandle);
+        }
+        StoreSlot* const slot = find_slot(idx);
+        if (slot == nullptr) [[unlikely]] {
+            return std::unexpected(StatusCode::InvalidHandle);
+        }
+        std::uint64_t cur = slot->state.load(std::memory_order_acquire);
+        for (;;) {
+            if (static_cast<std::uint32_t>(cur >> StoreSlot::kGenShift) != gen ||
+                (cur & StoreSlot::kAliveBit) == 0u) [[unlikely]] {
+                return std::unexpected(StatusCode::InvalidHandle);
+            }
+            if ((cur & StoreSlot::kReadersMask) == StoreSlot::kReadersMask) [[unlikely]] {
+                return std::unexpected(StatusCode::HandleBusy);
+            }
+            if (slot->state.compare_exchange_weak(
+                    cur, cur + 1u, std::memory_order_acquire, std::memory_order_acquire)) [[likely]] {
+                return ReadLease{slot, slot->payload};
+            }
+        }
+    }
+
+    [[nodiscard]] StatusCode remove(std::uint64_t bits, DecodedSlot*& out_payload) noexcept {
+        out_payload = nullptr;
+        std::uint32_t idx = 0u;
+        std::uint32_t gen = 0u;
+        if (!decode_handle(bits, idx, gen)) [[unlikely]] {
+            return StatusCode::InvalidHandle;
+        }
+        StoreSlot* const slot = find_slot(idx);
+        if (slot == nullptr) [[unlikely]] {
+            return StatusCode::InvalidHandle;
+        }
+        const std::uint64_t expected =
+            (static_cast<std::uint64_t>(gen) << StoreSlot::kGenShift) | StoreSlot::kAliveBit;
+        const std::uint32_t next_gen = (gen == 0xFFFF'FFFFu) ? 1u : (gen + 1u);
+        const std::uint64_t dead = static_cast<std::uint64_t>(next_gen) << StoreSlot::kGenShift;
+        std::uint64_t observed = expected;
+        if (!slot->state.compare_exchange_strong(
+                observed, dead, std::memory_order_acq_rel, std::memory_order_acquire)) [[unlikely]] {
+            if (static_cast<std::uint32_t>(observed >> StoreSlot::kGenShift) == gen &&
+                (observed & StoreSlot::kAliveBit) != 0u &&
+                (observed & StoreSlot::kReadersMask) != 0u) {
+                return StatusCode::HandleBusy;
+            }
+            return StatusCode::InvalidHandle;
+        }
+        out_payload = std::exchange(slot->payload, nullptr);
+        push_free_slot(idx, slot);
+        return StatusCode::Ok;
+    }
+
+    void drain_all(ReclaimFn reclaim, void* ctx) noexcept {
+        assert(reclaim != nullptr);
+        for (std::atomic<SlotChunk*>& entry : chunks_) {
+            SlotChunk* const chunk = entry.load(std::memory_order_acquire);
+            if (chunk == nullptr) {
+                continue;
+            }
+            for (StoreSlot& slot : chunk->slots) {
+                const std::uint64_t prev = slot.state.exchange(
+                    std::uint64_t{1u} << StoreSlot::kGenShift, std::memory_order_acq_rel);
+                if ((prev & StoreSlot::kAliveBit) != 0u) {
+                    if (DecodedSlot* p = std::exchange(slot.payload, nullptr); p != nullptr) {
+                        reclaim(p, ctx);
+                    }
+                }
+            }
+        }
+        free_head_.store(kEmptyFreeHead, std::memory_order_release);
+        next_virgin_.store(0u, std::memory_order_release);
+    }
+
+private:
+    struct SlotChunk final {
+        std::array<StoreSlot, kChunkSize> slots{};
+    };
+
+    [[nodiscard]] static constexpr std::uint16_t compute_tag(
+        std::uint32_t idx, std::uint32_t gen) noexcept {
+        const std::uint32_t h = (idx * 0x9E37'79B1u) ^ (gen * 0x85EB'CA77u);
+        return static_cast<std::uint16_t>(((h >> 16u) ^ h) & 0xFFFFu);
+    }
+
+    [[nodiscard]] static constexpr std::uint64_t encode_handle(
+        std::uint32_t idx, std::uint32_t gen) noexcept {
+        const std::uint16_t tag = compute_tag(idx, gen);
+        return static_cast<std::uint64_t>(idx & 0xFFFFu) |
+               (static_cast<std::uint64_t>(gen) << 16u) |
+               (static_cast<std::uint64_t>(tag) << 48u);
+    }
+
+    [[nodiscard]] static constexpr bool decode_handle(
+        std::uint64_t bits, std::uint32_t& out_idx, std::uint32_t& out_gen) noexcept {
+        if (bits == 0u) [[unlikely]] {
+            return false;
+        }
+        const auto idx = static_cast<std::uint32_t>(bits & 0xFFFFu);
+        const auto gen = static_cast<std::uint32_t>((bits >> 16u) & 0xFFFF'FFFFu);
+        const auto tag = static_cast<std::uint16_t>((bits >> 48u) & 0xFFFFu);
+        if (gen == 0u || tag != compute_tag(idx, gen)) [[unlikely]] {
+            return false;
+        }
+        out_idx = idx;
+        out_gen = gen;
+        return true;
+    }
+
+    [[nodiscard]] StoreSlot* find_slot(std::uint32_t idx) const noexcept {
+        const std::uint32_t ci = idx >> kChunkShift;
+        if (ci >= kMaxChunks) [[unlikely]] {
+            return nullptr;
+        }
+        SlotChunk* const chunk = chunks_[ci].load(std::memory_order_acquire);
+        return (chunk != nullptr) ? &chunk->slots[idx & kChunkMask] : nullptr;
+    }
+
+    [[nodiscard]] DRACO_AOT_NOINLINE SlotChunk* ensure_chunk(std::uint32_t ci) noexcept {
+        SlotChunk* existing = chunks_[ci].load(std::memory_order_acquire);
+        if (existing != nullptr) {
+            return existing;
+        }
+        void* raw = ::operator new(sizeof(SlotChunk), std::align_val_t{alignof(SlotChunk)}, std::nothrow);
+        if (raw == nullptr) [[unlikely]] {
+            return nullptr;
+        }
+        SlotChunk* created = std::construct_at(static_cast<SlotChunk*>(raw));
+        SlotChunk* expected = nullptr;
+        if (chunks_[ci].compare_exchange_strong(
+                expected, created, std::memory_order_release, std::memory_order_acquire)) {
+            return created;
+        }
+        std::destroy_at(created);
+        ::operator delete(created, sizeof(SlotChunk), std::align_val_t{alignof(SlotChunk)});
+        return expected;
+    }
+
+    [[nodiscard]] StatusCode acquire_free_slot(std::uint32_t& out_idx, StoreSlot*& out_slot) noexcept {
+        std::uint64_t head = free_head_.load(std::memory_order_acquire);
+        for (;;) {
+            const auto idx = static_cast<std::uint32_t>(head & kFreeIndexMask);
+            if (idx == kInvalidSlot) {
+                break;
+            }
+            StoreSlot* const slot = find_slot(idx);
+            assert(slot != nullptr);
+            const std::uint32_t next_idx = slot->next_free.load(std::memory_order_relaxed);
+            const std::uint64_t next_tag = ((head >> kFreeTagShift) + 1ULL) << kFreeTagShift;
+            if (free_head_.compare_exchange_weak(
+                    head,
+                    next_tag | static_cast<std::uint64_t>(next_idx),
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) [[likely]] {
+                out_idx = idx;
+                out_slot = slot;
+                return StatusCode::Ok;
+            }
+        }
+        std::uint32_t cur = next_virgin_.load(std::memory_order_acquire);
+        for (;;) {
+            if (cur >= kMaxSlots) [[unlikely]] {
+                return StatusCode::HandleTableFull;
+            }
+            SlotChunk* const chunk = ensure_chunk(cur >> kChunkShift);
+            if (chunk == nullptr) [[unlikely]] {
+                return StatusCode::OutOfMemory;
+            }
+            if (next_virgin_.compare_exchange_weak(
+                    cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) [[likely]] {
+                out_idx = cur;
+                out_slot = &chunk->slots[cur & kChunkMask];
+                return StatusCode::Ok;
+            }
+        }
+    }
+
+    void push_free_slot(std::uint32_t idx, StoreSlot* slot) noexcept {
+        std::uint64_t head = free_head_.load(std::memory_order_relaxed);
+        for (;;) {
+            const auto old_idx = static_cast<std::uint32_t>(head & kFreeIndexMask);
+            slot->next_free.store(old_idx, std::memory_order_relaxed);
+            const std::uint64_t next_tag = ((head >> kFreeTagShift) + 1ULL) << kFreeTagShift;
+            if (free_head_.compare_exchange_weak(
+                    head,
+                    next_tag | static_cast<std::uint64_t>(idx),
+                    std::memory_order_release,
+                    std::memory_order_relaxed)) [[likely]] {
+                return;
+            }
+        }
+    }
+
+    void move_from(GenerationalSlotTable& other) noexcept {
+        free_head_.store(
+            other.free_head_.exchange(kEmptyFreeHead, std::memory_order_acq_rel),
+            std::memory_order_release);
+        next_virgin_.store(
+            other.next_virgin_.exchange(0u, std::memory_order_acq_rel),
+            std::memory_order_release);
+        for (std::size_t i = 0u; i < kMaxChunks; ++i) {
+            SlotChunk* c = other.chunks_[i].exchange(nullptr, std::memory_order_acq_rel);
+            chunks_[i].store(c, std::memory_order_release);
+        }
+    }
+
+    void release_chunks() noexcept {
+        for (std::atomic<SlotChunk*>& entry : chunks_) {
+            if (SlotChunk* c = entry.exchange(nullptr, std::memory_order_acq_rel); c != nullptr) {
+                std::destroy_at(c);
+                ::operator delete(c, sizeof(SlotChunk), std::align_val_t{alignof(SlotChunk)});
+            }
+        }
+    }
+
+    DRACO_AOT_MSVC_ALIGN_PUSH
+    alignas(kCacheLineSize) std::atomic<std::uint64_t> free_head_{kEmptyFreeHead};
+    alignas(kCacheLineSize) std::atomic<std::uint32_t> next_virgin_{0u};
+    alignas(kCacheLineSize) std::array<std::atomic<SlotChunk*>, kMaxChunks> chunks_{};
+    DRACO_AOT_MSVC_ALIGN_POP
+};
+
