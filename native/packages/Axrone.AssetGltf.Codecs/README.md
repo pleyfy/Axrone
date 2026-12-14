@@ -35,7 +35,7 @@ policies and rejects required Draco payloads with a coded
 ### Draco (native)
 
 - Decodes attributes and triangle indices in one pass through
-  `axr_draco_*`; glTF attributes are mapped through the Draco `unique_id`,
+  `draco_aot_*`; glTF attributes are mapped through the Draco `unique_id`,
   like the glTF extension requires.
 - Attribute values are converted to floats per point; layouts the bridge
   cannot represent are rejected instead of being silently misread.

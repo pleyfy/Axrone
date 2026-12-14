@@ -1,14 +1,14 @@
 # runtimes/
 
-RID-specific `axrone_draco` native libraries live here after a build:
+RID-specific `draco_aot` native libraries live here after a build:
 
 ```text
 runtimes/
-  win-x64/native/axrone_draco.dll
-  linux-x64/native/libaxrone_draco.so
-  osx-x64/native/libaxrone_draco.dylib
-  osx-arm64/native/libaxrone_draco.dylib
-  android-arm64/native/libaxrone_draco.so
+  win-x64/native/draco_aot.dll
+  linux-x64/native/libdraco_aot.so
+  osx-x64/native/libdraco_aot.dylib
+  osx-arm64/native/libdraco_aot.dylib
+  android-arm64/native/libdraco_aot.so
 ```
 
 Built from `native/extern/draco-bridge` (official google/draco sources).

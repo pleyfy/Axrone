@@ -33,9 +33,6 @@ internal static class NativeLibraryProbe
     {
         string fileName = libraryName switch
         {
-            "axrone_draco" => OperatingSystem.IsWindows()
-                ? "axrone_draco.dll"
-                : OperatingSystem.IsMacOS() ? "libaxrone_draco.dylib" : "libaxrone_draco.so",
             "draco_aot" => OperatingSystem.IsWindows()
                 ? "draco_aot.dll"
                 : OperatingSystem.IsMacOS() ? "libdraco_aot.dylib" : "libdraco_aot.so",
