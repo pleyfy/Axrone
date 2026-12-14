@@ -2826,3 +2826,646 @@ private:
     DRACO_AOT_MSVC_ALIGN_POP
 };
 
+} // namespace detail
+
+template <SimdPolicy TSimd = NativeSimdPolicy, AllocatorPolicy TAlloc = AlignedHeapAllocator>
+class BasicDecoderContext final {
+public:
+    using simd_policy = TSimd;
+    using allocator_policy = TAlloc;
+
+    BasicDecoderContext() noexcept = default;
+    explicit BasicDecoderContext(TAlloc alloc) noexcept : alloc_(std::move(alloc)) {}
+
+    BasicDecoderContext(const BasicDecoderContext&) = delete;
+    BasicDecoderContext& operator=(const BasicDecoderContext&) = delete;
+
+    BasicDecoderContext(BasicDecoderContext&& other) noexcept
+        : slot_(std::exchange(other.slot_, nullptr)),
+          alloc_(std::move(other.alloc_)) {}
+
+    BasicDecoderContext& operator=(BasicDecoderContext&& other) noexcept {
+        if (this != &other) {
+            destroy_slot();
+            slot_ = std::exchange(other.slot_, nullptr);
+            alloc_ = std::move(other.alloc_);
+        }
+        return *this;
+    }
+
+    ~BasicDecoderContext() noexcept {
+        destroy_slot();
+    }
+
+    [[nodiscard]] static std::expected<GeometryType, StatusCode> sniff(
+        std::span<const std::uint8_t> encoded) noexcept {
+        if (encoded.empty()) [[unlikely]] {
+            return std::unexpected(StatusCode::CorruptBitstream);
+        }
+        if (encoded.data() == nullptr) [[unlikely]] {
+            return std::unexpected(StatusCode::NullPointer);
+        }
+        draco::DecoderBuffer buf;
+        buf.Init(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+        const auto gt = draco::Decoder::GetEncodedGeometryType(&buf);
+        if (!gt.ok()) [[unlikely]] {
+            return std::unexpected(StatusCode::CorruptBitstream);
+        }
+        if (gt.value() == draco::TRIANGULAR_MESH) {
+            return GeometryType::TriangularMesh;
+        }
+        if (gt.value() == draco::POINT_CLOUD) {
+            return GeometryType::PointCloud;
+        }
+        return std::unexpected(StatusCode::UnsupportedGeometryType);
+    }
+
+    [[nodiscard]] std::expected<GeometryHeader, StatusCode> decode(
+        std::span<const std::uint8_t> encoded,
+        const DecodeOptions& options = {}) noexcept {
+        if (const StatusCode rc = detail::validate_decode_options(options); rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        if (const StatusCode rc = ensure_slot(); rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        if (const StatusCode rc = slot_->decode_in_place(encoded, options); rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        return slot_->header();
+    }
+
+    [[nodiscard]] std::expected<GeometryHeader, StatusCode> decode_direct(
+        std::span<const std::uint8_t> encoded,
+        const DirectExtractPlan& plan,
+        const DecodeOptions& options = {}) noexcept {
+        auto hdr = decode(encoded, options);
+        if (!hdr) [[unlikely]] {
+            return std::unexpected(hdr.error());
+        }
+        if (const StatusCode rc = detail::execute_direct_extract_plan(*slot_, plan, TSimd::kEnableSimd);
+            rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        return *hdr;
+    }
+
+    void reset() noexcept {
+        if (slot_ != nullptr) {
+            slot_->clear();
+        }
+    }
+
+    [[nodiscard]] bool has_geometry() const noexcept {
+        return slot_ != nullptr && slot_->has_geometry();
+    }
+
+    [[nodiscard]] std::expected<GeometryHeader, StatusCode> header() const noexcept {
+        if (!has_geometry()) [[unlikely]] {
+            return std::unexpected(StatusCode::NoDecodedGeometry);
+        }
+        return slot_->header();
+    }
+
+    [[nodiscard]] std::expected<std::uint32_t, StatusCode> get_attributes(
+        std::span<AttributeDesc> dst) const noexcept {
+        if (!has_geometry()) [[unlikely]] {
+            return std::unexpected(StatusCode::NoDecodedGeometry);
+        }
+        const draco::PointCloud* const pc = slot_->active_cloud();
+        const std::uint32_t count = slot_->header().num_attributes;
+        if (dst.size() < static_cast<std::size_t>(count)) [[unlikely]] {
+            return std::unexpected(StatusCode::BufferTooSmall);
+        }
+        if (count > 0u && dst.data() == nullptr) [[unlikely]] {
+            return std::unexpected(StatusCode::NullPointer);
+        }
+        for (std::uint32_t i = 0u; i < count; ++i) {
+            dst[i] = detail::build_attribute_desc(*pc, i);
+        }
+        return count;
+    }
+
+    [[nodiscard]] std::expected<std::int32_t, StatusCode> find_attribute(
+        AttributeType type, std::uint32_t occurrence = 0u) const noexcept {
+        if (!detail::is_valid_attribute_type(type)) [[unlikely]] {
+            return std::unexpected(StatusCode::InvalidArgument);
+        }
+        if (!has_geometry()) [[unlikely]] {
+            return std::unexpected(StatusCode::NoDecodedGeometry);
+        }
+        const draco::PointCloud* const pc = slot_->active_cloud();
+        const std::uint32_t count = slot_->header().num_attributes;
+        const draco::GeometryAttribute::Type dt = detail::to_draco_attr(type);
+        std::uint32_t seen = 0u;
+        for (std::uint32_t i = 0u; i < count; ++i) {
+            const draco::PointAttribute* const att = pc->attribute(static_cast<int>(i));
+            if (att != nullptr && att->attribute_type() == dt) {
+                if (seen == occurrence) {
+                    return static_cast<std::int32_t>(i);
+                }
+                ++seen;
+            }
+        }
+        return std::unexpected(StatusCode::AttributeNotFound);
+    }
+
+    [[nodiscard]] std::expected<std::int32_t, StatusCode> find_attribute_by_unique_id(
+        std::uint32_t unique_id) const noexcept {
+        if (!has_geometry()) [[unlikely]] {
+            return std::unexpected(StatusCode::NoDecodedGeometry);
+        }
+        const draco::PointCloud* const pc = slot_->active_cloud();
+        const int id = pc->GetAttributeIdByUniqueId(unique_id);
+        if (id < 0) [[unlikely]] {
+            return std::unexpected(StatusCode::AttributeNotFound);
+        }
+        return static_cast<std::int32_t>(id);
+    }
+
+    [[nodiscard]] std::expected<AttributeTransformInfo, StatusCode> get_attribute_transform(
+        std::int32_t attr_index) const noexcept {
+        if (!has_geometry()) [[unlikely]] {
+            return std::unexpected(StatusCode::NoDecodedGeometry);
+        }
+        AttributeTransformInfo info{};
+        if (const StatusCode rc =
+                detail::query_attribute_transform(*slot_->active_cloud(), attr_index, info);
+            rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        return info;
+    }
+
+    [[nodiscard]] StatusCode extract(
+        std::span<const AttributeExtractChannel> channels,
+        std::uint32_t vertex_stride,
+        std::span<std::uint8_t> dst_bytes) const noexcept {
+        if (!has_geometry()) [[unlikely]] {
+            return StatusCode::NoDecodedGeometry;
+        }
+        return detail::extract_channels_single_pass(
+            *slot_->active_cloud(), channels, vertex_stride, dst_bytes, TSimd::kEnableSimd);
+    }
+
+    [[nodiscard]] StatusCode extract_plan(const DirectExtractPlan& plan) const noexcept {
+        if (!has_geometry()) [[unlikely]] {
+            return StatusCode::NoDecodedGeometry;
+        }
+        return detail::execute_direct_extract_plan(*slot_, plan, TSimd::kEnableSimd);
+    }
+
+    [[nodiscard]] std::expected<std::size_t, StatusCode> extract_indices_u32(
+        std::span<std::uint32_t> dst) const noexcept {
+        if (!has_geometry()) [[unlikely]] {
+            return std::unexpected(StatusCode::NoDecodedGeometry);
+        }
+        const draco::Mesh* const mesh = slot_->active_mesh();
+        if (mesh == nullptr) [[unlikely]] {
+            return std::unexpected(StatusCode::UnsupportedGeometryType);
+        }
+        if (const StatusCode rc = detail::extract_mesh_indices_u32(*mesh, dst);
+            rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        return static_cast<std::size_t>(mesh->num_faces()) * 3u;
+    }
+
+    [[nodiscard]] std::expected<std::size_t, StatusCode> extract_indices_u16(
+        std::span<std::uint16_t> dst) const noexcept {
+        if (!has_geometry()) [[unlikely]] {
+            return std::unexpected(StatusCode::NoDecodedGeometry);
+        }
+        const draco::Mesh* const mesh = slot_->active_mesh();
+        if (mesh == nullptr) [[unlikely]] {
+            return std::unexpected(StatusCode::UnsupportedGeometryType);
+        }
+        if (const StatusCode rc = detail::extract_mesh_indices_u16(*mesh, dst, TSimd::kEnableSimd);
+            rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        return static_cast<std::size_t>(mesh->num_faces()) * 3u;
+    }
+
+    [[nodiscard]] std::expected<std::int32_t, StatusCode> get_metadata_int32(
+        std::int32_t attr_index, std::string_view key) const noexcept {
+        if (!has_geometry()) [[unlikely]] {
+            return std::unexpected(StatusCode::NoDecodedGeometry);
+        }
+        std::int32_t val = 0;
+        if (const StatusCode rc =
+                detail::query_metadata_int32(*slot_->active_cloud(), attr_index, key, val);
+            rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        return val;
+    }
+
+    [[nodiscard]] std::expected<double, StatusCode> get_metadata_f64(
+        std::int32_t attr_index, std::string_view key) const noexcept {
+        if (!has_geometry()) [[unlikely]] {
+            return std::unexpected(StatusCode::NoDecodedGeometry);
+        }
+        double val = 0.0;
+        if (const StatusCode rc =
+                detail::query_metadata_f64(*slot_->active_cloud(), attr_index, key, val);
+            rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        return val;
+    }
+
+    [[nodiscard]] std::expected<std::size_t, StatusCode> get_metadata_string(
+        std::int32_t attr_index, std::string_view key, std::span<char> dst) const noexcept {
+        if (!has_geometry()) [[unlikely]] {
+            return std::unexpected(StatusCode::NoDecodedGeometry);
+        }
+        std::size_t len = 0u;
+        if (const StatusCode rc =
+                detail::query_metadata_string(*slot_->active_cloud(), attr_index, key, dst, len);
+            rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        return len;
+    }
+
+    [[nodiscard]] std::expected<std::size_t, StatusCode> get_metadata_i32_array(
+        std::int32_t attr_index, std::string_view key, std::span<std::int32_t> dst) const noexcept {
+        if (!has_geometry()) [[unlikely]] {
+            return std::unexpected(StatusCode::NoDecodedGeometry);
+        }
+        std::size_t cnt = 0u;
+        if (const StatusCode rc =
+                detail::query_metadata_i32_array(*slot_->active_cloud(), attr_index, key, dst, cnt);
+            rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        return cnt;
+    }
+
+    [[nodiscard]] std::expected<std::size_t, StatusCode> get_metadata_f64_array(
+        std::int32_t attr_index, std::string_view key, std::span<double> dst) const noexcept {
+        if (!has_geometry()) [[unlikely]] {
+            return std::unexpected(StatusCode::NoDecodedGeometry);
+        }
+        std::size_t cnt = 0u;
+        if (const StatusCode rc =
+                detail::query_metadata_f64_array(*slot_->active_cloud(), attr_index, key, dst, cnt);
+            rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        return cnt;
+    }
+
+    [[nodiscard]] detail::DecodedSlot* release_slot_for_store() noexcept {
+        return std::exchange(slot_, nullptr);
+    }
+
+private:
+    [[nodiscard]] StatusCode ensure_slot() noexcept {
+        if (slot_ != nullptr) [[likely]] {
+            return StatusCode::Ok;
+        }
+        void* raw = alloc_.allocate(sizeof(detail::DecodedSlot), alignof(detail::DecodedSlot));
+        if (raw == nullptr) [[unlikely]] {
+            return StatusCode::OutOfMemory;
+        }
+        if (!detail::is_ptr_aligned(raw, alignof(detail::DecodedSlot))) [[unlikely]] {
+            alloc_.deallocate(raw, sizeof(detail::DecodedSlot), alignof(detail::DecodedSlot));
+            return StatusCode::StrideMisaligned;
+        }
+        slot_ = std::construct_at(static_cast<detail::DecodedSlot*>(raw));
+        return StatusCode::Ok;
+    }
+
+    void destroy_slot() noexcept {
+        if (slot_ != nullptr) {
+            std::destroy_at(slot_);
+            alloc_.deallocate(slot_, sizeof(detail::DecodedSlot), alignof(detail::DecodedSlot));
+            slot_ = nullptr;
+        }
+    }
+
+    detail::DecodedSlot* slot_{nullptr};
+    DRACO_AOT_NO_UNIQUE_ADDRESS TAlloc alloc_{};
+};
+
+class EncoderContext final {
+public:
+    EncoderContext() noexcept = default;
+    EncoderContext(const EncoderContext&) = delete;
+    EncoderContext& operator=(const EncoderContext&) = delete;
+    EncoderContext(EncoderContext&&) noexcept = default;
+    EncoderContext& operator=(EncoderContext&&) noexcept = default;
+    ~EncoderContext() noexcept = default;
+
+    [[nodiscard]] std::expected<EncodeStats, StatusCode> encode(
+        GeometryType geometry_type,
+        std::uint32_t num_points,
+        std::span<const AttributeInput> attributes,
+        const IndexBufferInput* indices_opt,
+        const EncodeOptions& options = {}) noexcept {
+        if (const StatusCode rc = detail::validate_encode_inputs(
+                geometry_type, num_points, attributes, indices_opt, options);
+            rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        EncodeStats stats{};
+        if (const StatusCode rc = detail::encode_draco_buffer(
+                geometry_type, num_points, attributes, indices_opt, options, buffer_, stats);
+            rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        return stats;
+    }
+
+    [[nodiscard]] std::expected<EncodeStats, StatusCode> encode_into(
+        GeometryType geometry_type,
+        std::uint32_t num_points,
+        std::span<const AttributeInput> attributes,
+        const IndexBufferInput* indices_opt,
+        std::span<std::uint8_t> dst,
+        const EncodeOptions& options = {}) noexcept {
+        auto stats = encode(geometry_type, num_points, attributes, indices_opt, options);
+        if (!stats) [[unlikely]] {
+            return std::unexpected(stats.error());
+        }
+        if (dst.size() < buffer_.size()) [[unlikely]] {
+            return std::unexpected(StatusCode::BufferTooSmall);
+        }
+        if (buffer_.size() != 0u) {
+            if (dst.data() == nullptr) [[unlikely]] {
+                return std::unexpected(StatusCode::NullPointer);
+            }
+            std::memcpy(dst.data(), buffer_.data(), buffer_.size());
+        }
+        return *stats;
+    }
+
+    [[nodiscard]] ByteSpanView encoded_view() const noexcept {
+        return ByteSpanView{
+            reinterpret_cast<const std::uint8_t*>(buffer_.data()),
+            buffer_.size()};
+    }
+
+    void reset() noexcept {
+        buffer_.Clear();
+    }
+
+private:
+    draco::EncoderBuffer buffer_{};
+};
+
+struct StoredGeometryResult final {
+    GeometryHandle handle{};
+    GeometryHeader header{};
+};
+
+template <SimdPolicy TSimd = NativeSimdPolicy, AllocatorPolicy TAlloc = AlignedHeapAllocator>
+class BasicGeometryStore final {
+public:
+    using simd_policy = TSimd;
+    using allocator_policy = TAlloc;
+
+    static constexpr std::uint64_t kMaxHandles = detail::GenerationalSlotTable::kMaxSlots;
+
+    BasicGeometryStore() noexcept = default;
+    explicit BasicGeometryStore(TAlloc alloc) noexcept : alloc_(std::move(alloc)) {}
+
+    BasicGeometryStore(const BasicGeometryStore&) = delete;
+    BasicGeometryStore& operator=(const BasicGeometryStore&) = delete;
+
+    BasicGeometryStore(BasicGeometryStore&& other) noexcept
+        : table_(std::move(other.table_)),
+          alloc_(std::move(other.alloc_)) {}
+
+    BasicGeometryStore& operator=(BasicGeometryStore&& other) noexcept {
+        if (this != &other) {
+            table_.drain_all(&reclaim_thunk, this);
+            table_ = std::move(other.table_);
+            alloc_ = std::move(other.alloc_);
+        }
+        return *this;
+    }
+
+    ~BasicGeometryStore() noexcept {
+        table_.drain_all(&reclaim_thunk, this);
+    }
+
+    [[nodiscard]] static constexpr AbiInfo abi_info() noexcept {
+        AbiInfo info{};
+        info.abi_version = kAbiVersion;
+        info.struct_size = static_cast<std::uint32_t>(sizeof(AbiInfo));
+        info.simd_flags = TSimd::kSimdFlags;
+        info.feature_flags =
+            kFeatureOneShotDecode | kFeatureSinglePassInterleave | kFeatureGpuPackedFormats |
+            kFeatureQuantizationTransforms | kFeatureMetadata | kFeatureExpertEncoder |
+            kFeatureGenerationalStore;
+        info.cacheline_bytes = kCacheLineSize;
+        info.max_store_handles = kMaxHandles;
+        return info;
+    }
+
+    [[nodiscard]] std::expected<StoredGeometryResult, StatusCode> decode(
+        std::span<const std::uint8_t> encoded,
+        const DecodeOptions& options = {}) noexcept {
+        if (const StatusCode rc = detail::validate_decode_options(options); rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        void* raw = alloc_.allocate(sizeof(detail::DecodedSlot), alignof(detail::DecodedSlot));
+        if (raw == nullptr) [[unlikely]] {
+            return std::unexpected(StatusCode::OutOfMemory);
+        }
+        if (!detail::is_ptr_aligned(raw, alignof(detail::DecodedSlot))) [[unlikely]] {
+            alloc_.deallocate(raw, sizeof(detail::DecodedSlot), alignof(detail::DecodedSlot));
+            return std::unexpected(StatusCode::StrideMisaligned);
+        }
+        auto* slot = std::construct_at(static_cast<detail::DecodedSlot*>(raw));
+        if (const StatusCode rc = slot->decode_in_place(encoded, options); rc != StatusCode::Ok) [[unlikely]] {
+            destroy_slot(slot);
+            return std::unexpected(rc);
+        }
+        const GeometryHeader hdr = slot->header();
+        auto bits = table_.insert(slot);
+        if (!bits) [[unlikely]] {
+            destroy_slot(slot);
+            return std::unexpected(bits.error());
+        }
+        return StoredGeometryResult{GeometryHandle{*bits}, hdr};
+    }
+
+    [[nodiscard]] std::expected<GeometryHeader, StatusCode> header(GeometryHandle h) const noexcept {
+        auto lease = table_.acquire_read(h.bits);
+        if (!lease) [[unlikely]] {
+            return std::unexpected(lease.error());
+        }
+        return lease->get()->header();
+    }
+
+    [[nodiscard]] std::expected<std::uint32_t, StatusCode> get_attributes(
+        GeometryHandle h, std::span<AttributeDesc> dst) const noexcept {
+        auto lease = table_.acquire_read(h.bits);
+        if (!lease) [[unlikely]] {
+            return std::unexpected(lease.error());
+        }
+        const detail::DecodedSlot* const slot = lease->get();
+        const std::uint32_t count = slot->header().num_attributes;
+        if (dst.size() < static_cast<std::size_t>(count)) [[unlikely]] {
+            return std::unexpected(StatusCode::BufferTooSmall);
+        }
+        if (count > 0u && dst.data() == nullptr) [[unlikely]] {
+            return std::unexpected(StatusCode::NullPointer);
+        }
+        const draco::PointCloud* const pc = slot->active_cloud();
+        for (std::uint32_t i = 0u; i < count; ++i) {
+            dst[i] = detail::build_attribute_desc(*pc, i);
+        }
+        return count;
+    }
+
+    [[nodiscard]] std::expected<AttributeTransformInfo, StatusCode> get_attribute_transform(
+        GeometryHandle h, std::int32_t attr_index) const noexcept {
+        auto lease = table_.acquire_read(h.bits);
+        if (!lease) [[unlikely]] {
+            return std::unexpected(lease.error());
+        }
+        AttributeTransformInfo info{};
+        if (const StatusCode rc =
+                detail::query_attribute_transform(*lease->get()->active_cloud(), attr_index, info);
+            rc != StatusCode::Ok) [[unlikely]] {
+            return std::unexpected(rc);
+        }
+        return info;
+    }
+
+    [[nodiscard]] StatusCode extract_plan(
+        GeometryHandle h, const DirectExtractPlan& plan) const noexcept {
+        auto lease = table_.acquire_read(h.bits);
+        if (!lease) [[unlikely]] {
+            return lease.error();
+        }
+        return detail::execute_direct_extract_plan(*lease->get(), plan, TSimd::kEnableSimd);
+    }
+
+    [[nodiscard]] StatusCode destroy(GeometryHandle h) noexcept {
+        detail::DecodedSlot* slot = nullptr;
+        if (const StatusCode rc = table_.remove(h.bits, slot); rc != StatusCode::Ok) [[unlikely]] {
+            return rc;
+        }
+        if (slot != nullptr) [[likely]] {
+            destroy_slot(slot);
+        }
+        return StatusCode::Ok;
+    }
+
+private:
+    void destroy_slot(detail::DecodedSlot* slot) noexcept {
+        std::destroy_at(slot);
+        alloc_.deallocate(slot, sizeof(detail::DecodedSlot), alignof(detail::DecodedSlot));
+    }
+
+    static void reclaim_thunk(detail::DecodedSlot* slot, void* ctx) noexcept {
+        static_cast<BasicGeometryStore*>(ctx)->destroy_slot(slot);
+    }
+
+    detail::GenerationalSlotTable table_{};
+    DRACO_AOT_NO_UNIQUE_ADDRESS TAlloc alloc_{};
+};
+
+using DecoderContext = BasicDecoderContext<NativeSimdPolicy, AlignedHeapAllocator>;
+using GeometryStore = BasicGeometryStore<NativeSimdPolicy, AlignedHeapAllocator>;
+using HostAllocDecoderContext = BasicDecoderContext<NativeSimdPolicy, HostCallbackAllocator>;
+using HostAllocGeometryStore = BasicGeometryStore<NativeSimdPolicy, HostCallbackAllocator>;
+
+struct DecoderHandle final {
+    DecoderContext impl{};
+};
+
+struct EncoderHandle final {
+    EncoderContext impl{};
+};
+
+struct StoreHandle final {
+    GeometryStore impl{};
+};
+
+template <class TStore = GeometryStore>
+class [[nodiscard]] ScopedStoredGeometry final {
+public:
+    ScopedStoredGeometry() noexcept = default;
+    ScopedStoredGeometry(TStore& store, GeometryHandle handle) noexcept
+        : store_(&store), handle_(handle) {}
+
+    ScopedStoredGeometry(const ScopedStoredGeometry&) = delete;
+    ScopedStoredGeometry& operator=(const ScopedStoredGeometry&) = delete;
+
+    ScopedStoredGeometry(ScopedStoredGeometry&& other) noexcept
+        : store_(std::exchange(other.store_, nullptr)),
+          handle_(std::exchange(other.handle_, GeometryHandle{})) {}
+
+    ScopedStoredGeometry& operator=(ScopedStoredGeometry&& other) noexcept {
+        if (this != &other) {
+            reset();
+            store_ = std::exchange(other.store_, nullptr);
+            handle_ = std::exchange(other.handle_, GeometryHandle{});
+        }
+        return *this;
+    }
+
+    ~ScopedStoredGeometry() noexcept {
+        reset();
+    }
+
+    void reset() noexcept {
+        if (store_ != nullptr && handle_.is_valid()) {
+            [[maybe_unused]] const StatusCode rc = store_->destroy(handle_);
+            assert(rc == StatusCode::Ok);
+        }
+        store_ = nullptr;
+        handle_ = GeometryHandle{};
+    }
+
+    [[nodiscard]] GeometryHandle release() noexcept {
+        store_ = nullptr;
+        return std::exchange(handle_, GeometryHandle{});
+    }
+
+    [[nodiscard]] GeometryHandle get() const noexcept { return handle_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return store_ != nullptr && handle_.is_valid(); }
+
+private:
+    TStore* store_{nullptr};
+    GeometryHandle handle_{};
+};
+
+[[nodiscard]] DRACO_AOT_NOINLINE inline std::string_view status_message(StatusCode code) noexcept {
+    switch (code) {
+        case StatusCode::Ok: return "Ok";
+        case StatusCode::InvalidArgument: return "Invalid argument";
+        case StatusCode::NullPointer: return "Null pointer";
+        case StatusCode::InvalidHandle: return "Invalid or expired handle";
+        case StatusCode::HandleBusy: return "Handle pinned by active reader";
+        case StatusCode::HandleTableFull: return "Handle table full";
+        case StatusCode::NoDecodedGeometry: return "Decoder context holds no geometry";
+        case StatusCode::BufferTooSmall: return "Buffer too small";
+        case StatusCode::OutOfMemory: return "Out of memory";
+        case StatusCode::CorruptBitstream: return "Corrupt Draco bitstream";
+        case StatusCode::UnsupportedGeometryType: return "Unsupported geometry type";
+        case StatusCode::UnsupportedDataType: return "Unsupported data type";
+        case StatusCode::UnsupportedOutputFormat: return "Unsupported output format";
+        case StatusCode::AttributeNotFound: return "Attribute not found";
+        case StatusCode::MetadataNotFound: return "Metadata entry not found";
+        case StatusCode::TransformNotFound: return "Attribute transform not found";
+        case StatusCode::IndexOverflow16: return "Index exceeds uint16 range";
+        case StatusCode::StrideMisaligned: return "Stride or alignment invalid";
+        case StatusCode::SizeOverflow: return "Arithmetic size overflow";
+        case StatusCode::EncodeFailed: return "Draco encode failed";
+        case StatusCode::DecodeFailed: return "Draco decode failed";
+        case StatusCode::FaceIndexOutOfBounds: return "Face index out of bounds";
+        case StatusCode::OverlappingLayout: return "Overlapping extract layout";
+        default: return "Unknown status";
+    }
+}
+
+extern "C" {
+
