@@ -97,6 +97,12 @@ public readonly struct NativeDracoMeshPolicy : IDracoMeshPolicy
                     return GltfDracoDecodeStatus.LimitExceeded;
                 }
 
+                if ((long)vertexCount * components > int.MaxValue)
+                {
+                    decodedBytes = required + attributeBytes;
+                    return GltfDracoDecodeStatus.LimitExceeded;
+                }
+
                 required += attributeBytes;
                 uniqueIds[i] = (int)uniqueId;
                 componentCounts[i] = components;
@@ -148,6 +154,14 @@ public readonly struct NativeDracoMeshPolicy : IDracoMeshPolicy
 
             decodedBytes = required;
             return GltfDracoDecodeStatus.Success;
+        }
+        catch (Exception exception) when (exception is DllNotFoundException
+            or BadImageFormatException
+            or EntryPointNotFoundException
+            or TypeInitializationException)
+        {
+            mesh = null;
+            return GltfDracoDecodeStatus.NativeUnavailable;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {

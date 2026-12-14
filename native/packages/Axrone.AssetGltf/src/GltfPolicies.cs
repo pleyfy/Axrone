@@ -65,6 +65,9 @@ public enum GltfDracoDecodeStatus : byte
 
     /// <summary>Decoded buffers would exceed <see cref="GltfDracoDecodeLimits.MaxDecodedBytes"/>.</summary>
     LimitExceeded = 3,
+
+    /// <summary>The native Draco library for this RID is missing or unusable.</summary>
+    NativeUnavailable = 4,
 }
 
 /// <summary>Pre-allocation budget for one Draco decode.</summary>

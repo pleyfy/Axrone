@@ -734,6 +734,12 @@ public static class GltfCompileExtensions
                             ThrowHelper.ThrowLimit("MaxDecodedBytes", decodedBytes, limits.MaxDecodedBytes);
                         }
 
+                        if (status == GltfDracoDecodeStatus.NativeUnavailable)
+                        {
+                            ThrowHelper.ThrowSchema(
+                                $"Mesh {m} primitive {p} requires the axrone_draco native library, which is not available for this RID.");
+                        }
+
                         if (status == GltfDracoDecodeStatus.Unsupported)
                         {
                             ThrowHelper.ThrowAccessor(
