@@ -2031,3 +2031,296 @@ DRACO_AOT_ALWAYS_INLINE void emit_channel_vertex(
     return StatusCode::Ok;
 }
 
+[[nodiscard]] DRACO_AOT_NOINLINE inline StatusCode attach_metadata_entries(
+    draco::PointCloud& pc,
+    std::span<const MetadataEntryInput> entries,
+    std::span<const int> att_ids) noexcept {
+    if (entries.empty()) {
+        return StatusCode::Ok;
+    }
+    auto geom_md = std::make_unique<draco::GeometryMetadata>();
+    std::array<std::unique_ptr<draco::AttributeMetadata>, kMaxAttributes> attr_mds{};
+
+    const auto apply_entry = [](draco::Metadata& md, const MetadataEntryInput& e) noexcept -> StatusCode {
+        if (e.key_utf8 == nullptr || e.key_length == 0u) [[unlikely]] {
+            return StatusCode::InvalidArgument;
+        }
+        const std::string key(e.key_utf8, e.key_length);
+        switch (e.kind) {
+            case MetadataValueKind::Int32: {
+                if (e.value_ptr == nullptr) [[unlikely]] {
+                    return StatusCode::NullPointer;
+                }
+                std::int32_t v = 0;
+                std::memcpy(&v, e.value_ptr, sizeof(v));
+                md.AddEntryInt(key, v);
+                return StatusCode::Ok;
+            }
+            case MetadataValueKind::Float64: {
+                if (e.value_ptr == nullptr) [[unlikely]] {
+                    return StatusCode::NullPointer;
+                }
+                double v = 0.0;
+                std::memcpy(&v, e.value_ptr, sizeof(v));
+                md.AddEntryDouble(key, v);
+                return StatusCode::Ok;
+            }
+            case MetadataValueKind::Utf8String: {
+                if (e.value_count > 0u && e.value_ptr == nullptr) [[unlikely]] {
+                    return StatusCode::NullPointer;
+                }
+                md.AddEntryString(
+                    key,
+                    (e.value_count > 0u) ? std::string(static_cast<const char*>(e.value_ptr), e.value_count)
+                                         : std::string{});
+                return StatusCode::Ok;
+            }
+            case MetadataValueKind::Int32Array: {
+                if (e.value_count > 0u && e.value_ptr == nullptr) [[unlikely]] {
+                    return StatusCode::NullPointer;
+                }
+                std::vector<std::int32_t> arr(e.value_count);
+                if (e.value_count > 0u) {
+                    std::memcpy(arr.data(), e.value_ptr, static_cast<std::size_t>(e.value_count) * sizeof(std::int32_t));
+                }
+                md.AddEntryIntArray(key, arr);
+                return StatusCode::Ok;
+            }
+            case MetadataValueKind::Float64Array: {
+                if (e.value_count > 0u && e.value_ptr == nullptr) [[unlikely]] {
+                    return StatusCode::NullPointer;
+                }
+                std::vector<double> arr(e.value_count);
+                if (e.value_count > 0u) {
+                    std::memcpy(arr.data(), e.value_ptr, static_cast<std::size_t>(e.value_count) * sizeof(double));
+                }
+                md.AddEntryDoubleArray(key, arr);
+                return StatusCode::Ok;
+            }
+            default:
+                return StatusCode::InvalidArgument;
+        }
+    };
+
+    for (const MetadataEntryInput& e : entries) {
+        if (e.target_attribute_index < 0) {
+            if (const StatusCode rc = apply_entry(*geom_md, e); rc != StatusCode::Ok) [[unlikely]] {
+                return rc;
+            }
+        } else {
+            const auto ti = static_cast<std::size_t>(e.target_attribute_index);
+            if (ti >= att_ids.size()) [[unlikely]] {
+                return StatusCode::AttributeNotFound;
+            }
+            if (attr_mds[ti] == nullptr) {
+                attr_mds[ti] = std::make_unique<draco::AttributeMetadata>();
+                const draco::PointAttribute* const att = pc.attribute(att_ids[ti]);
+                if (att != nullptr) {
+                    attr_mds[ti]->set_att_unique_id(att->unique_id());
+                }
+            }
+            if (const StatusCode rc = apply_entry(*attr_mds[ti], e); rc != StatusCode::Ok) [[unlikely]] {
+                return rc;
+            }
+        }
+    }
+
+    for (std::size_t i = 0u; i < att_ids.size(); ++i) {
+        if (attr_mds[i] != nullptr) {
+            geom_md->AddAttributeMetadata(std::move(attr_mds[i]));
+        }
+    }
+    pc.AddMetadata(std::move(geom_md));
+    return StatusCode::Ok;
+}
+
+[[nodiscard]] constexpr int default_quant_for_attr(
+    AttributeType t, const EncodeOptions& opts) noexcept {
+    switch (t) {
+        case AttributeType::Position: return opts.position_quantization_bits;
+        case AttributeType::Normal: return opts.normal_quantization_bits;
+        case AttributeType::TexCoord: return opts.tex_coord_quantization_bits;
+        case AttributeType::Color: return opts.color_quantization_bits;
+        case AttributeType::Generic: return opts.generic_quantization_bits;
+        case AttributeType::Invalid:
+        default: return 0;
+    }
+}
+
+[[nodiscard]] DRACO_AOT_NOINLINE inline StatusCode encode_draco_buffer(
+    GeometryType geom_type,
+    std::uint32_t num_points,
+    std::span<const AttributeInput> inputs,
+    const IndexBufferInput* indices_opt,
+    const EncodeOptions& opts,
+    draco::EncoderBuffer& out_buf,
+    EncodeStats& out_stats) noexcept {
+    out_buf.Clear();
+    out_stats = EncodeStats{};
+
+    const bool eff_mesh =
+        (geom_type == GeometryType::TriangularMesh) &&
+        ((opts.flags & kEncodeFlagForcePointCloud) == 0u);
+
+    draco::Mesh mesh;
+    draco::PointCloud pc;
+    draco::PointCloud* const target =
+        eff_mesh ? static_cast<draco::PointCloud*>(&mesh) : &pc;
+    target->set_num_points(num_points);
+
+    std::array<int, kMaxAttributes> att_ids{};
+    for (std::size_t i = 0u; i < inputs.size(); ++i) {
+        const AttributeInput& in = inputs[i];
+        const std::size_t elem_sz =
+            static_cast<std::size_t>(in.num_components) *
+            static_cast<std::size_t>(data_type_size(in.data_type));
+        const std::size_t src_stride =
+            (in.byte_stride == 0u) ? elem_sz : static_cast<std::size_t>(in.byte_stride);
+
+        draco::GeometryAttribute ga;
+        ga.Init(to_draco_attr(in.attribute_type),
+                nullptr,
+                static_cast<std::int8_t>(in.num_components),
+                to_draco_dt(in.data_type),
+                in.normalized != 0u,
+                static_cast<std::int64_t>(elem_sz),
+                0);
+        const int att_id = target->AddAttribute(ga, true, num_points);
+        if (att_id < 0) [[unlikely]] {
+            return StatusCode::EncodeFailed;
+        }
+        att_ids[i] = att_id;
+        draco::PointAttribute* const att = target->attribute(att_id);
+        if (in.unique_id != kAutoUniqueId) {
+            att->set_unique_id(in.unique_id);
+        }
+        if (num_points > 0u) {
+            if (src_stride == elem_sz && att->buffer() != nullptr &&
+                att->byte_stride() == static_cast<std::int64_t>(elem_sz) &&
+                att->byte_offset() == 0 &&
+                att->buffer()->data_size() >= static_cast<std::size_t>(num_points) * elem_sz) {
+                std::memcpy(att->buffer()->data(),
+                            in.data,
+                            static_cast<std::size_t>(num_points) * elem_sz);
+            } else {
+                for (std::uint32_t p = 0u; p < num_points; ++p) {
+                    att->SetAttributeValue(
+                        draco::AttributeValueIndex(p),
+                        in.data + static_cast<std::size_t>(p) * src_stride);
+                }
+            }
+        }
+    }
+
+    if (eff_mesh && indices_opt != nullptr) {
+        const std::uint32_t num_faces = indices_opt->index_count / 3u;
+        mesh.SetNumFaces(num_faces);
+        if (indices_opt->index_stride == 2u) {
+            for (std::uint32_t f = 0u; f < num_faces; ++f) {
+                const std::size_t b = static_cast<std::size_t>(f) * 3u;
+                std::uint16_t idx[3] = {0u, 0u, 0u};
+                std::memcpy(idx, indices_opt->data + b * 2u, 6u);
+                mesh.SetFace(draco::FaceIndex(f),
+                             {draco::PointIndex(idx[0]),
+                              draco::PointIndex(idx[1]),
+                              draco::PointIndex(idx[2])});
+            }
+        } else {
+            for (std::uint32_t f = 0u; f < num_faces; ++f) {
+                const std::size_t b = static_cast<std::size_t>(f) * 3u;
+                std::uint32_t idx[3] = {0u, 0u, 0u};
+                std::memcpy(idx, indices_opt->data + b * 4u, 12u);
+                mesh.SetFace(draco::FaceIndex(f),
+                             {draco::PointIndex(idx[0]),
+                              draco::PointIndex(idx[1]),
+                              draco::PointIndex(idx[2])});
+            }
+        }
+    }
+
+    if (opts.metadata_entry_count > 0u) {
+        if (const StatusCode rc = attach_metadata_entries(
+                *target,
+                std::span<const MetadataEntryInput>{opts.metadata_entries, opts.metadata_entry_count},
+                std::span<const int>{att_ids.data(), inputs.size()});
+            rc != StatusCode::Ok) [[unlikely]] {
+            return rc;
+        }
+    }
+
+#ifdef DRACO_ATTRIBUTE_DEDUPLICATION_SUPPORTED
+    if ((opts.flags & kEncodeFlagDeduplicateAttributes) != 0u) {
+        if (!target->DeduplicateAttributeValues()) [[unlikely]] {
+            return StatusCode::EncodeFailed;
+        }
+    }
+#endif
+#ifdef DRACO_ATTRIBUTE_INDICES_DEDUPLICATION_SUPPORTED
+    if ((opts.flags & kEncodeFlagDeduplicatePointIds) != 0u) {
+        target->DeduplicatePointIds();
+    }
+#endif
+
+    draco::ExpertEncoder encoder =
+        eff_mesh ? draco::ExpertEncoder(mesh) : draco::ExpertEncoder(pc);
+    encoder.SetSpeedOptions(opts.encode_speed, opts.decode_speed);
+    encoder.SetTrackEncodedProperties((opts.flags & kEncodeFlagTrackProperties) != 0u);
+
+    switch (opts.encoding_method) {
+        case EncodingMethod::MeshSequential:
+            encoder.SetEncodingMethod(draco::MESH_SEQUENTIAL_ENCODING);
+            break;
+        case EncodingMethod::MeshEdgebreaker:
+            encoder.SetEncodingMethod(draco::MESH_EDGEBREAKER_ENCODING);
+            break;
+        case EncodingMethod::PointCloudSequential:
+            encoder.SetEncodingMethod(draco::POINT_CLOUD_SEQUENTIAL_ENCODING);
+            break;
+        case EncodingMethod::PointCloudKdTree:
+            encoder.SetEncodingMethod(draco::POINT_CLOUD_KD_TREE_ENCODING);
+            break;
+        case EncodingMethod::Auto:
+        default:
+            break;
+    }
+
+    for (std::size_t i = 0u; i < inputs.size(); ++i) {
+        const AttributeInput& in = inputs[i];
+        const int aid = att_ids[i];
+        const AttributeEncodeConfig* const cfg = in.config_opt;
+        const int qbits = (cfg != nullptr && cfg->quantization_bits >= 0)
+                              ? cfg->quantization_bits
+                              : default_quant_for_attr(in.attribute_type, opts);
+        if (cfg != nullptr && (cfg->flags & kAttrEncodeFlagExplicitQuantization) != 0u) {
+            if (qbits > 0) {
+                encoder.SetAttributeExplicitQuantization(
+                    aid,
+                    qbits,
+                    static_cast<int>(in.num_components),
+                    cfg->origin.data(),
+                    cfg->range);
+            }
+        } else if (qbits > 0) {
+            encoder.SetAttributeQuantization(aid, qbits);
+        }
+
+        if (cfg != nullptr && cfg->prediction_scheme != PredictionScheme::Default) {
+            const draco::Status ps =
+                encoder.SetAttributePredictionScheme(aid, static_cast<int>(cfg->prediction_scheme));
+            if (!ps.ok()) [[unlikely]] {
+                return StatusCode::EncodeFailed;
+            }
+        }
+    }
+
+    const draco::Status st = encoder.EncodeToBuffer(&out_buf);
+    if (!st.ok()) [[unlikely]] {
+        return StatusCode::EncodeFailed;
+    }
+
+    out_stats.encoded_byte_size = out_buf.size();
+    out_stats.num_encoded_points = static_cast<std::uint64_t>(encoder.num_encoded_points());
+    out_stats.num_encoded_faces = static_cast<std::uint64_t>(encoder.num_encoded_faces());
+    return StatusCode::Ok;
+}
+
