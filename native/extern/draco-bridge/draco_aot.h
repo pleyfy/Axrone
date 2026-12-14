@@ -1017,3 +1017,374 @@ inline void write_scalar_from_f64(std::uint8_t* dst, OutputFormat fmt, double v)
     }
 }
 
+inline void convert_f32_to_f16_contiguous(
+    std::uint16_t* dst, const float* src, std::size_t count, bool enable_simd) noexcept {
+    std::size_t i = 0u;
+#if DRACO_AOT_HAS_AVX2 && DRACO_AOT_HAS_F16C
+    if (enable_simd) {
+        for (; i + 8u <= count; i += 8u) {
+            const __m256 v = _mm256_loadu_ps(src + i);
+            const __m128i h = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), h);
+        }
+    }
+#elif DRACO_AOT_HAS_NEON_FP16
+    if (enable_simd) {
+        for (; i + 4u <= count; i += 4u) {
+            const float32x4_t v = vld1q_f32(src + i);
+            const float16x4_t h = vcvt_f16_f32(v);
+            vst1_u16(dst + i, vreinterpret_u16_f16(h));
+        }
+    }
+#else
+    (void)enable_simd;
+#endif
+    for (; i < count; ++i) {
+        dst[i] = f32_to_f16_scalar(src[i]);
+    }
+}
+
+inline void convert_f32_to_unorm8_contiguous(
+    std::uint8_t* dst, const float* src, std::size_t count, bool enable_simd) noexcept {
+    std::size_t i = 0u;
+#if DRACO_AOT_HAS_AVX2
+    if (enable_simd) {
+        const __m256 zero = _mm256_setzero_ps();
+        const __m256 one = _mm256_set1_ps(1.0f);
+        const __m256 scale = _mm256_set1_ps(255.0f);
+        const __m256 half = _mm256_set1_ps(0.5f);
+        for (; i + 16u <= count; i += 16u) {
+            const __m256 a = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(src + i), zero), one);
+            const __m256 b = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(src + i + 8u), zero), one);
+            const __m256i ai = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(a, scale), half));
+            const __m256i bi = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(b, scale), half));
+            const __m256i p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(ai, bi), 0xD8);
+            const __m128i lo = _mm256_castsi256_si128(p16);
+            const __m128i hi = _mm256_extracti128_si256(p16, 1);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_packus_epi16(lo, hi));
+        }
+    }
+#elif DRACO_AOT_HAS_NEON
+    if (enable_simd) {
+        const float32x4_t zero = vdupq_n_f32(0.0f);
+        const float32x4_t one = vdupq_n_f32(1.0f);
+        const float32x4_t scale = vdupq_n_f32(255.0f);
+        const float32x4_t half = vdupq_n_f32(0.5f);
+        for (; i + 8u <= count; i += 8u) {
+            const float32x4_t a = vminq_f32(vmaxq_f32(vld1q_f32(src + i), zero), one);
+            const float32x4_t b = vminq_f32(vmaxq_f32(vld1q_f32(src + i + 4u), zero), one);
+            const uint32x4_t au = vcvtq_u32_f32(vmlaq_f32(half, a, scale));
+            const uint32x4_t bu = vcvtq_u32_f32(vmlaq_f32(half, b, scale));
+            const uint16x8_t p16 = vcombine_u16(vqmovn_u32(au), vqmovn_u32(bu));
+            vst1_u8(dst + i, vqmovn_u16(p16));
+        }
+    }
+#else
+    (void)enable_simd;
+#endif
+    for (; i < count; ++i) {
+        dst[i] = f32_to_unorm8(src[i]);
+    }
+}
+
+[[nodiscard]] inline StatusCode extract_mesh_indices_u32(
+    const draco::Mesh& mesh, std::span<std::uint32_t> dst) noexcept {
+    const std::uint32_t num_faces = mesh.num_faces();
+    std::size_t total = 0u;
+    if (!checked_mul(static_cast<std::size_t>(num_faces), 3u, total)) [[unlikely]] {
+        return StatusCode::SizeOverflow;
+    }
+    if (dst.size() < total) [[unlikely]] {
+        return StatusCode::BufferTooSmall;
+    }
+    if (num_faces == 0u) [[unlikely]] {
+        return StatusCode::Ok;
+    }
+    if (dst.data() == nullptr) [[unlikely]] {
+        return StatusCode::NullPointer;
+    }
+    std::uint32_t* const out = dst.data();
+    std::uint32_t f = 0u;
+    for (; f + 4u <= num_faces; f += 4u) {
+        const auto& f0 = mesh.face(draco::FaceIndex(f));
+        const auto& f1 = mesh.face(draco::FaceIndex(f + 1u));
+        const auto& f2 = mesh.face(draco::FaceIndex(f + 2u));
+        const auto& f3 = mesh.face(draco::FaceIndex(f + 3u));
+        const std::size_t b = static_cast<std::size_t>(f) * 3u;
+        out[b] = f0[0].value();
+        out[b + 1u] = f0[1].value();
+        out[b + 2u] = f0[2].value();
+        out[b + 3u] = f1[0].value();
+        out[b + 4u] = f1[1].value();
+        out[b + 5u] = f1[2].value();
+        out[b + 6u] = f2[0].value();
+        out[b + 7u] = f2[1].value();
+        out[b + 8u] = f2[2].value();
+        out[b + 9u] = f3[0].value();
+        out[b + 10u] = f3[1].value();
+        out[b + 11u] = f3[2].value();
+    }
+    for (; f < num_faces; ++f) {
+        const auto& face = mesh.face(draco::FaceIndex(f));
+        const std::size_t b = static_cast<std::size_t>(f) * 3u;
+        out[b] = face[0].value();
+        out[b + 1u] = face[1].value();
+        out[b + 2u] = face[2].value();
+    }
+    return StatusCode::Ok;
+}
+
+[[nodiscard]] inline StatusCode narrow_u32_to_u16_checked(
+    std::uint16_t* dst, const std::uint32_t* src, std::size_t count, bool enable_simd) noexcept {
+    std::size_t i = 0u;
+    std::uint32_t scalar_or = 0u;
+#if DRACO_AOT_HAS_AVX2
+    if (enable_simd && count >= 16u) {
+        __m256i acc_or = _mm256_setzero_si256();
+        for (; i + 16u <= count; i += 16u) {
+            const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+            const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 8u));
+            acc_or = _mm256_or_si256(acc_or, _mm256_or_si256(v0, v1));
+            const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(v0, v1), 0xD8);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), packed);
+        }
+        const __m256i hi_mask = _mm256_set1_epi32(static_cast<int>(0xFFFF'0000u));
+        if (_mm256_testz_si256(acc_or, hi_mask) == 0) [[unlikely]] {
+            return StatusCode::IndexOverflow16;
+        }
+    }
+#elif DRACO_AOT_HAS_SSE41
+    if (enable_simd && count >= 8u) {
+        __m128i acc_or = _mm_setzero_si128();
+        for (; i + 8u <= count; i += 8u) {
+            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+            const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 4u));
+            acc_or = _mm_or_si128(acc_or, _mm_or_si128(v0, v1));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_packus_epi32(v0, v1));
+        }
+        const __m128i hi_mask = _mm_set1_epi32(static_cast<int>(0xFFFF'0000u));
+        if (_mm_testz_si128(acc_or, hi_mask) == 0) [[unlikely]] {
+            return StatusCode::IndexOverflow16;
+        }
+    }
+#elif DRACO_AOT_HAS_NEON
+    if (enable_simd && count >= 8u) {
+        uint32x4_t acc_or = vdupq_n_u32(0u);
+        for (; i + 8u <= count; i += 8u) {
+            const uint32x4_t v0 = vld1q_u32(src + i);
+            const uint32x4_t v1 = vld1q_u32(src + i + 4u);
+            acc_or = vorrq_u32(acc_or, vorrq_u32(v0, v1));
+            vst1q_u16(dst + i, vcombine_u16(vqmovn_u32(v0), vqmovn_u32(v1)));
+        }
+        if (vmaxvq_u32(acc_or) > 0xFFFFu) [[unlikely]] {
+            return StatusCode::IndexOverflow16;
+        }
+    }
+#else
+    (void)enable_simd;
+#endif
+    for (; i < count; ++i) {
+        const std::uint32_t v = src[i];
+        scalar_or |= v;
+        dst[i] = static_cast<std::uint16_t>(v);
+    }
+    return (scalar_or > 0xFFFFu) ? StatusCode::IndexOverflow16 : StatusCode::Ok;
+}
+
+[[nodiscard]] inline StatusCode extract_mesh_indices_u16(
+    const draco::Mesh& mesh, std::span<std::uint16_t> dst, bool enable_simd) noexcept {
+    const std::uint32_t num_faces = mesh.num_faces();
+    std::size_t total = 0u;
+    if (!checked_mul(static_cast<std::size_t>(num_faces), 3u, total)) [[unlikely]] {
+        return StatusCode::SizeOverflow;
+    }
+    if (dst.size() < total) [[unlikely]] {
+        return StatusCode::BufferTooSmall;
+    }
+    if (num_faces == 0u) [[unlikely]] {
+        return StatusCode::Ok;
+    }
+    if (dst.data() == nullptr) [[unlikely]] {
+        return StatusCode::NullPointer;
+    }
+
+    constexpr std::uint32_t kBatchFaces = 64u;
+    alignas(kCacheLineSize) std::array<std::uint32_t, kBatchFaces * 3u> tmp{};
+    std::uint16_t* const out = dst.data();
+
+    std::uint32_t f = 0u;
+    while (f < num_faces) {
+        const std::uint32_t batch = (num_faces - f < kBatchFaces) ? (num_faces - f) : kBatchFaces;
+        for (std::uint32_t k = 0u; k < batch; ++k) {
+            const auto& face = mesh.face(draco::FaceIndex(f + k));
+            const std::size_t tb = static_cast<std::size_t>(k) * 3u;
+            tmp[tb] = face[0].value();
+            tmp[tb + 1u] = face[1].value();
+            tmp[tb + 2u] = face[2].value();
+        }
+        const StatusCode rc = narrow_u32_to_u16_checked(
+            out + static_cast<std::size_t>(f) * 3u,
+            tmp.data(),
+            static_cast<std::size_t>(batch) * 3u,
+            enable_simd);
+        if (rc != StatusCode::Ok) [[unlikely]] {
+            return rc;
+        }
+        f += batch;
+    }
+    return StatusCode::Ok;
+}
+
+enum class FastChannelOp : std::uint8_t {
+    CopyExact = 0u,
+    Copy4 = 1u,
+    Copy8 = 2u,
+    Copy12 = 3u,
+    Copy16 = 4u,
+    F32ToF16 = 5u,
+    F32ToUNorm8 = 6u,
+    F32ToSNorm8 = 7u,
+    F32ToUNorm16 = 8u,
+    F32ToSNorm16 = 9u,
+    F32ToSNorm10_10_10_2 = 10u,
+    GenericConvert = 11u,
+};
+
+struct ResolvedChannel final {
+    const draco::PointAttribute* att{nullptr};
+    const std::uint8_t* src_base{nullptr};
+    std::size_t src_stride{0u};
+    std::size_t src_elem_bytes{0u};
+    std::size_t src_buffer_bytes{0u};
+    std::uint32_t dst_offset{0u};
+    std::uint32_t num_components{0u};
+    std::uint32_t att_size{0u};
+    DataType src_dt{DataType::Invalid};
+    OutputFormat dst_fmt{OutputFormat::Native};
+    FastChannelOp op{FastChannelOp::GenericConvert};
+    bool direct_identity{false};
+};
+
+[[nodiscard]] constexpr bool format_matches_native(OutputFormat fmt, DataType dt) noexcept {
+    if (fmt == OutputFormat::Native) {
+        return true;
+    }
+    const auto f = static_cast<std::uint32_t>(fmt);
+    const auto d = static_cast<std::uint32_t>(dt);
+    return f >= 1u && f <= 11u && f == d;
+}
+
+[[nodiscard]] constexpr FastChannelOp select_fast_op(
+    DataType src_dt, OutputFormat dst_fmt, std::size_t elem_bytes) noexcept {
+    if (format_matches_native(dst_fmt, src_dt)) {
+        switch (elem_bytes) {
+            case 4u: return FastChannelOp::Copy4;
+            case 8u: return FastChannelOp::Copy8;
+            case 12u: return FastChannelOp::Copy12;
+            case 16u: return FastChannelOp::Copy16;
+            default: return FastChannelOp::CopyExact;
+        }
+    }
+    if (src_dt == DataType::Float32) {
+        switch (dst_fmt) {
+            case OutputFormat::Float16: return FastChannelOp::F32ToF16;
+            case OutputFormat::UNorm8: return FastChannelOp::F32ToUNorm8;
+            case OutputFormat::SNorm8: return FastChannelOp::F32ToSNorm8;
+            case OutputFormat::UNorm16: return FastChannelOp::F32ToUNorm16;
+            case OutputFormat::SNorm16: return FastChannelOp::F32ToSNorm16;
+            case OutputFormat::SNorm10_10_10_2: return FastChannelOp::F32ToSNorm10_10_10_2;
+            default: break;
+        }
+    }
+    return FastChannelOp::GenericConvert;
+}
+
+DRACO_AOT_ALWAYS_INLINE void emit_channel_vertex(
+    std::uint8_t* dst, const std::uint8_t* src, const ResolvedChannel& ch) noexcept {
+    switch (ch.op) {
+        case FastChannelOp::Copy12:
+            std::memcpy(dst, src, 12u);
+            return;
+        case FastChannelOp::Copy8:
+            std::memcpy(dst, src, 8u);
+            return;
+        case FastChannelOp::Copy16:
+            std::memcpy(dst, src, 16u);
+            return;
+        case FastChannelOp::Copy4:
+            std::memcpy(dst, src, 4u);
+            return;
+        case FastChannelOp::CopyExact:
+            std::memcpy(dst, src, ch.src_elem_bytes);
+            return;
+        case FastChannelOp::F32ToF16:
+            for (std::uint32_t c = 0u; c < ch.num_components; ++c) {
+                float f = 0.0f;
+                std::memcpy(&f, src + static_cast<std::size_t>(c) * 4u, 4u);
+                const std::uint16_t h = f32_to_f16_scalar(f);
+                std::memcpy(dst + static_cast<std::size_t>(c) * 2u, &h, 2u);
+            }
+            return;
+        case FastChannelOp::F32ToUNorm8:
+            for (std::uint32_t c = 0u; c < ch.num_components; ++c) {
+                float f = 0.0f;
+                std::memcpy(&f, src + static_cast<std::size_t>(c) * 4u, 4u);
+                dst[c] = f32_to_unorm8(f);
+            }
+            return;
+        case FastChannelOp::F32ToSNorm8:
+            for (std::uint32_t c = 0u; c < ch.num_components; ++c) {
+                float f = 0.0f;
+                std::memcpy(&f, src + static_cast<std::size_t>(c) * 4u, 4u);
+                const std::int8_t s = f32_to_snorm8(f);
+                std::memcpy(dst + c, &s, 1u);
+            }
+            return;
+        case FastChannelOp::F32ToUNorm16:
+            for (std::uint32_t c = 0u; c < ch.num_components; ++c) {
+                float f = 0.0f;
+                std::memcpy(&f, src + static_cast<std::size_t>(c) * 4u, 4u);
+                const std::uint16_t u = f32_to_unorm16(f);
+                std::memcpy(dst + static_cast<std::size_t>(c) * 2u, &u, 2u);
+            }
+            return;
+        case FastChannelOp::F32ToSNorm16:
+            for (std::uint32_t c = 0u; c < ch.num_components; ++c) {
+                float f = 0.0f;
+                std::memcpy(&f, src + static_cast<std::size_t>(c) * 4u, 4u);
+                const std::int16_t s = f32_to_snorm16(f);
+                std::memcpy(dst + static_cast<std::size_t>(c) * 2u, &s, 2u);
+            }
+            return;
+        case FastChannelOp::F32ToSNorm10_10_10_2: {
+            float xyz[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            std::memcpy(xyz, src, static_cast<std::size_t>(ch.num_components) * 4u);
+            const std::uint32_t packed = f32x4_to_snorm10_10_10_2(xyz[0], xyz[1], xyz[2], xyz[3]);
+            std::memcpy(dst, &packed, 4u);
+            return;
+        }
+        case FastChannelOp::GenericConvert:
+        default: {
+            if (ch.dst_fmt == OutputFormat::SNorm10_10_10_2) {
+                const std::size_t sc = data_type_size(ch.src_dt);
+                float xyz[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (std::uint32_t c = 0u; c < ch.num_components; ++c) {
+                    xyz[c] = static_cast<float>(read_scalar_f64(src + static_cast<std::size_t>(c) * sc, ch.src_dt));
+                }
+                const std::uint32_t packed = f32x4_to_snorm10_10_10_2(xyz[0], xyz[1], xyz[2], xyz[3]);
+                std::memcpy(dst, &packed, 4u);
+                return;
+            }
+            const std::size_t sc = data_type_size(ch.src_dt);
+            const std::size_t dc =
+                output_format_elem_size(ch.dst_fmt, ch.src_dt, 1u);
+            for (std::uint32_t c = 0u; c < ch.num_components; ++c) {
+                const auto ci = static_cast<std::size_t>(c);
+                const double val = read_scalar_f64(src + ci * sc, ch.src_dt);
+                write_scalar_from_f64(dst + ci * dc, ch.dst_fmt, val);
+            }
+            return;
+        }
+    }
+}
+
