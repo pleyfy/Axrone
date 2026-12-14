@@ -58,7 +58,7 @@ public readonly struct HardwareIntrinsicsStrategy : INormalizationStrategy
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static float ReciprocalSqrt(float lengthSquared)
     {
-        if (System.Runtime.Intrinsics.X86.Sse.IsSupported)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && System.Runtime.Intrinsics.X86.Sse.IsSupported)
         {
             Vector128<float> vec = Vector128.CreateScalar(lengthSquared);
             Vector128<float> estimate = System.Runtime.Intrinsics.X86.Sse.ReciprocalSqrt(vec);

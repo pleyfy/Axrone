@@ -1,5 +1,7 @@
 namespace Axrone.Batching;
 
+using Axrone.Simd;
+
 using Axrone.Geometry;
 
 /// <summary>
@@ -34,7 +36,7 @@ public static unsafe partial class SimdBatchKernels
 
         nuint index = 0;
 
-        if (Vector256.IsHardwareAccelerated && count >= 8)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated && count >= 8)
         {
             var m11 = Vector256.Create(matrix.M11);
             var m12 = Vector256.Create(matrix.M12);
@@ -186,7 +188,7 @@ public static unsafe partial class SimdBatchKernels
         ref float targetBase = ref MemoryMarshal.GetReference(MemoryMarshal.Cast<Vec4, float>(destination));
         nuint index = 0;
 
-        if (Vector256.IsHardwareAccelerated && count >= 2)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated && count >= 2)
         {
             var r0 = Vector256.Create(matrix.M11, matrix.M12, matrix.M13, 0f, matrix.M11, matrix.M12, matrix.M13, 0f);
             var r1 = Vector256.Create(matrix.M21, matrix.M22, matrix.M23, 0f, matrix.M21, matrix.M22, matrix.M23, 0f);

@@ -181,6 +181,63 @@ public enum SimdFeature : byte
     /// <summary>AVX10.2.</summary>
     Avx10v2 = 37,
 
+    /// <summary>AVX-512 foundation with vector-length forms.</summary>
+    Avx512FVL = 38,
+
+    /// <summary>AVX-512 conflict detection with vector-length forms.</summary>
+    Avx512CDVL = 39,
+
+    /// <summary>AVX-512 byte/word with vector-length forms.</summary>
+    Avx512BWVL = 40,
+
+    /// <summary>AVX-512 doubleword/quadword with vector-length forms.</summary>
+    Avx512DQVL = 41,
+
+    /// <summary>AVX-512 VBMI with vector-length forms.</summary>
+    Avx512VbmiVL = 42,
+
+    /// <summary>AVX-512 VBMI2 with vector-length forms.</summary>
+    Avx512Vbmi2VL = 43,
+
+    /// <summary>AVX-VNNI INT8 with 512-bit forms.</summary>
+    AvxVnniInt8V512 = 44,
+
+    /// <summary>AVX-VNNI INT16 with 512-bit forms.</summary>
+    AvxVnniInt16V512 = 45,
+
+    /// <summary>GFNI with 256-bit forms.</summary>
+    GfniV256 = 46,
+
+    /// <summary>GFNI with 512-bit forms.</summary>
+    GfniV512 = 47,
+
+    /// <summary>VPCLMULQDQ with 256-bit forms.</summary>
+    PclmulqdqV256 = 48,
+
+    /// <summary>VPCLMULQDQ with 512-bit forms.</summary>
+    PclmulqdqV512 = 49,
+
+    /// <summary>AVX10.1 with 512-bit forms.</summary>
+    Avx10v1V512 = 50,
+
+    /// <summary>AVX10.2 with 512-bit forms.</summary>
+    Avx10v2V512 = 51,
+
+    /// <summary>Population count in 64-bit mode.</summary>
+    Popcnt64 = 52,
+
+    /// <summary>Leading zero count in 64-bit mode.</summary>
+    Lzcnt64 = 53,
+
+    /// <summary>Bit manipulation 1 in 64-bit mode.</summary>
+    Bmi1_64 = 54,
+
+    /// <summary>Bit manipulation 2 in 64-bit mode.</summary>
+    Bmi2_64 = 55,
+
+    /// <summary>64-bit x86 baseline (X64 intrinsics available).</summary>
+    X86Base64 = 56,
+
     /// <summary>ARM 64-bit baseline.</summary>
     ArmBase = 64,
 
@@ -268,4 +325,21 @@ public enum SimdDispatchTier : byte
 
     /// <summary>512-bit AVX-512 path.</summary>
     Avx512 = 3,
+}
+
+/// <summary>
+/// Hybrid-topology core kind reported by CPUID leaf 0x1A for the core that
+/// executed the probe. Diagnostics only: on hybrid parts the value depends on
+/// which core ran the probing thread, so it must never drive dispatch.
+/// </summary>
+public enum SimdCpuHybridKind : byte
+{
+    /// <summary>Not a hybrid part (or not x86).</summary>
+    None = 0,
+
+    /// <summary>Efficiency core (E-core).</summary>
+    EfficiencyCore = 0x20,
+
+    /// <summary>Performance core (P-core).</summary>
+    PerformanceCore = 0x40,
 }

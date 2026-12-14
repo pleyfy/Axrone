@@ -1,5 +1,7 @@
 namespace Axrone.Batching;
 
+using Axrone.Simd;
+
 /// <summary>
 /// Batch geometry kernels over the <see cref="Axrone.Numeric"/> primitives.
 /// </summary>
@@ -63,8 +65,9 @@ public static unsafe partial class SimdBatchKernels
     /// <param name="deltaTime">Elapsed time to integrate over.</param>
     /// <exception cref="ArgumentException"><paramref name="velocities"/> is shorter than <paramref name="positions"/>.</exception>
     /// <remarks>
-    /// Both spans are contiguous in component order, so this needs no AoS-to-SoA transpose and runs
-    /// as a flat vector pass over <c>count * 3</c> floats, cascading 256 → 128 → scalar.
+    /// Both spans are contiguous in component order, so this runs as a flat Axpy pass over
+    /// <c>count * 3</c> floats through <see cref="SimdFloat32.Axpy"/> (256-bit capped and
+    /// separate multiply-add by measurement; see Axrone.Simd).
     /// </remarks>
     public static void IntegrateVelocity(Span<Vec3> positions, ReadOnlySpan<Vec3> velocities, float deltaTime)
     {
@@ -73,47 +76,8 @@ public static unsafe partial class SimdBatchKernels
             ThrowHelper.ThrowMismatchedSpans();
         }
 
-        var scalarCount = (nuint)positions.Length * 3;
-        if (scalarCount == 0)
-        {
-            return;
-        }
-
-        ref float positionBase = ref MemoryMarshal.GetReference(MemoryMarshal.Cast<Vec3, float>(positions));
-        ref float velocityBase = ref MemoryMarshal.GetReference(MemoryMarshal.Cast<Vec3, float>(velocities));
-        nuint index = 0;
-
-        // No 512-bit tier by measurement: contiguous 512-bit passes clocked ~2x slower than 256-bit
-        // on the AVX-512 test machine (frequency downclock archetype); see GeometryKernelBenchmarks.
-        if (Vector256.IsHardwareAccelerated && scalarCount - index >= (nuint)Vector256<float>.Count)
-        {
-            var step = (nuint)Vector256<float>.Count;
-            var dt = Vector256.Create(deltaTime);
-            nuint limit = scalarCount - step + 1;
-            for (; index < limit; index += step)
-            {
-                var position = Vector256.LoadUnsafe(ref positionBase, index);
-                var velocity = Vector256.LoadUnsafe(ref velocityBase, index);
-                Vector256.Add(position, Vector256.Multiply(velocity, dt)).StoreUnsafe(ref positionBase, index);
-            }
-        }
-
-        if (Vector128.IsHardwareAccelerated && scalarCount - index >= (nuint)Vector128<float>.Count)
-        {
-            var step = (nuint)Vector128<float>.Count;
-            var dt = Vector128.Create(deltaTime);
-            nuint limit = scalarCount - step + 1;
-            for (; index < limit; index += step)
-            {
-                var position = Vector128.LoadUnsafe(ref positionBase, index);
-                var velocity = Vector128.LoadUnsafe(ref velocityBase, index);
-                Vector128.Add(position, Vector128.Multiply(velocity, dt)).StoreUnsafe(ref positionBase, index);
-            }
-        }
-
-        for (; index < scalarCount; index++)
-        {
-            Unsafe.Add(ref positionBase, index) += Unsafe.Add(ref velocityBase, index) * deltaTime;
-        }
+        var positionFloats = MemoryMarshal.Cast<Vec3, float>(positions);
+        var velocityFloats = MemoryMarshal.Cast<Vec3, float>(velocities)[..positionFloats.Length];
+        SimdFloat32.Axpy(deltaTime, velocityFloats, positionFloats, positionFloats);
     }
 }

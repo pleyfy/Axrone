@@ -39,10 +39,16 @@
     <!-- CA1027: Flags on SimdFeature — actively wrong: values are distinct per feature and
          combine only through FeatureBitmask256, never by bitwise-OR of the enum itself -->
     <NoWarn>$(NoWarn);CA1027</NoWarn>
+    <!-- CA1034: C# 14 extension blocks are reported as nested types — intentional SoA surface API -->
+    <NoWarn>$(NoWarn);CA1034</NoWarn>
+    <!-- CA2201: AlignedAlloc failure in the SoA slab substrate is a genuine out-of-memory condition -->
+    <NoWarn>$(NoWarn);CA2201</NoWarn>
   </PropertyGroup>
 
   <ItemGroup Label="PublicApi">
     <InternalsVisibleTo Include="Axrone.Simd.Tests" />
+    <InternalsVisibleTo Include="Axrone.Numeric.Soa" />
+    <InternalsVisibleTo Include="Axrone.Simd.Benchmarks" />
   </ItemGroup>
 
   <ItemGroup>
@@ -51,6 +57,7 @@
 
   <ItemGroup>
     <Compile Remove="tests/**" />
+    <Compile Remove="benchmarks/**" />
     <Compile Remove="reference/**" />
   </ItemGroup>
 

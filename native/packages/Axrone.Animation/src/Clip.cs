@@ -50,10 +50,9 @@ public enum ChannelTarget : byte
 /// A readonly struct over the two key arrays rather than a reference type: a
 /// channel is an immutable, copy-cheap value, and holding a clip worth of tracks
 /// in one array keeps the per-channel sample loop cache-resident instead of
-/// chasing a pointer per track. Nothing is shared by mutation — the arrays are
-/// owned by the ctor and never reallocated — so the only state that has to change
-/// after construction is the bind-time curve slot, and that travels through
-/// <see cref="WithBoundSlot"/> as a copy.
+/// chasing a pointer per track. Nothing is shared by mutation: the arrays are
+/// owned by the ctor and never reallocated, and binding state lives with the
+/// runtime that binds, not on the channel.
 ///
 /// The key arrays are deliberately not defensive copies: a channel borrows the
 /// caller's arrays, and sampling treats them as immutable authoring data. Do not
@@ -91,12 +90,6 @@ public readonly struct AnimationChannel
 
     /// <summary>Target curve for curve channels.</summary>
     public CurveId? TargetCurveId { get; }
-
-    /// <summary>
-    /// Bind-time resolved curve slot; <c>-1</c> until <see cref="AnimationClip.Bind"/>
-    /// resolves it. Sampling falls back to dictionary lookup while unbound.
-    /// </summary>
-    public int CurveSlot { get; }
 
     /// <summary>
     /// Creates a channel; validates target, bone range, ascending finite times,
@@ -144,7 +137,6 @@ public readonly struct AnimationChannel
         _keyTimes = times;
         _keyValues = values;
         TargetCurveId = curveId;
-        CurveSlot = -1;
 
         Stride = interpolation == InterpolationMode.CubicSpline ? componentCount * 3 : componentCount;
 
@@ -153,34 +145,6 @@ public readonly struct AnimationChannel
             AnimationThrowHelper.ThrowValidation(AnimationErrorCode.ValidationClipMismatch, $"Channel stride mismatch: times({times.Length}) * stride({Stride}) != values({values.Length}).");
         }
     }
-
-    /// <summary>
-    /// Private rebind copy. The public ctor re-validates authoring data on every
-    /// call, which a bind must not pay for: rebinding replaces one already-proven
-    /// integer and nothing else.
-    /// </summary>
-    private AnimationChannel(AnimationChannel source, int curveSlot)
-    {
-        _keyTimes = source._keyTimes;
-        _keyValues = source._keyValues;
-        BoneIndex = source.BoneIndex;
-        Target = source.Target;
-        Interpolation = source.Interpolation;
-        Stride = source.Stride;
-        TargetCurveId = source.TargetCurveId;
-        CurveSlot = curveSlot;
-    }
-
-    /// <summary>
-    /// Returns this channel bound to a curve slot, sharing the same key arrays.
-    /// The channel is otherwise immutable, so binding is a copy rather than a
-    /// mutation: the previous value stays valid and usable, which is what keeps
-    /// <see cref="AnimationClip.Bind"/> idempotent and re-entrant.
-    /// </summary>
-    /// <param name="slot">Resolved curve slot, or <c>-1</c> to stay unbound.</param>
-    /// <returns>A channel identical to this one except for its curve slot.</returns>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly AnimationChannel WithBoundSlot(int slot) => new(this, slot);
 
     /// <summary>
     /// Edge rule for the first key, resolved per mode like the segment blend.
@@ -339,10 +303,16 @@ public readonly record struct FootContact(float StartTime, float EndTime, int Bo
 /// <summary>Named set of channels with events, foot contacts, and tags.</summary>
 public sealed class AnimationClip
 {
-    private AnimationChannel[] _channels;
-    private int[] _segmentHints;
+    // Immutable snapshot: channels and their segment hints are swapped together,
+    // so a concurrent Sample can never pair a new channel array with an old hint
+    // array (or a torn AnimationChannel).
+    private sealed record ChannelSnapshot(AnimationChannel[] Channels, int[] Hints);
+
+    private ChannelSnapshot _snapshot;
+    private int _channelRevision;
     private ClipEvent[] _events;
     private FootContact[] _footContacts;
+    private readonly HashSet<string> _tags;
 
     /// <summary>Clip identity.</summary>
     public ClipId Id { get; }
@@ -351,7 +321,10 @@ public sealed class AnimationClip
     public float Duration { get; }
 
     /// <summary>Channels.</summary>
-    public ReadOnlySpan<AnimationChannel> Channels => _channels;
+    public ReadOnlySpan<AnimationChannel> Channels => Volatile.Read(ref _snapshot).Channels;
+
+    /// <summary>Increments whenever <see cref="RebuildChannels"/> swaps the track set.</summary>
+    public int ChannelRevision => Volatile.Read(ref _channelRevision);
 
     /// <summary>Sorted events.</summary>
     public ReadOnlySpan<ClipEvent> Events => _events;
@@ -360,7 +333,7 @@ public sealed class AnimationClip
     public ReadOnlySpan<FootContact> FootContacts => _footContacts;
 
     /// <summary>Tags for motion matching.</summary>
-    public HashSet<string> Tags { get; }
+    public IReadOnlySet<string> Tags => _tags;
 
     /// <summary>Creates a clip, sanitizing events, contacts, and tags.</summary>
     public AnimationClip(ClipId id, float duration, AnimationChannel[] channels, ClipEvent[]? events = null, FootContact[]? contacts = null, IEnumerable<string>? tags = null)
@@ -376,8 +349,8 @@ public sealed class AnimationClip
         }
 
         Id = id;
-        _channels = channels;
-        _segmentHints = new int[channels.Length];
+        _snapshot = new ChannelSnapshot(channels, new int[channels.Length]);
+        ValidateUniqueTracks(id, channels);
 
         float maxKeyTime = 0.0f;
         for (int i = 0; i < channels.Length; i++)
@@ -420,98 +393,46 @@ public sealed class AnimationClip
 
         _footContacts = cleanContacts.ToArray();
 
-        Tags = new HashSet<string>(StringComparer.Ordinal);
+        _tags = new HashSet<string>(StringComparer.Ordinal);
         if (tags != null)
         {
             foreach (string tag in tags)
             {
                 if (!string.IsNullOrWhiteSpace(tag))
                 {
-                    Tags.Add(tag);
+                    _tags.Add(tag);
                 }
             }
         }
     }
 
     /// <summary>
-    /// Replaces channels (streaming merge).
+    /// Replaces channels (streaming merge). The new track set is published as one
+    /// immutable snapshot, so a concurrent <see cref="Sample(float, AnimationFrame, bool, ReadOnlySpan{CurveHandle})"/>
+    /// sees either the whole old set or the whole new set, never a mixture. Segment hints restart
+    /// because the new set is a fresh search space; a stale hint could not change
+    /// a result (see <see cref="FastMath.FindSegment(ReadOnlySpan{float}, float, ref int)"/>).
     ///
-    /// Curve slots survive the swap. A streamed track is new data, not a new
-    /// identity, so a curve channel carrying a <see cref="AnimationChannel.TargetCurveId"/>
-    /// that the previous set already resolved inherits that slot. Dropping the
-    /// binding here would silently demote every streamed curve back to the
-    /// dictionary lookup path, which is a per-frame regression with no visible
-    /// symptom — the values stay correct, only the speed collapses.
-    ///
-    /// Slot hints do not survive: the new track set is a fresh search space, so
-    /// every channel restarts its search. A stale hint could not change a result
-    /// (see <see cref="FastMath.FindSegment(ReadOnlySpan{float}, float, ref int)"/>),
-    /// but a fresh buffer is also the honest state and keeps the two arrays the
-    /// same length by construction.
-    ///
-    /// The clip keeps ownership of <paramref name="newChannels"/> — it stores the
-    /// array itself and the carry-over writes rebound tracks back into it — so the
-    /// caller must not touch the array after this call, exactly as before.
+    /// The clip keeps ownership of <paramref name="newChannels"/>, so the caller
+    /// must not touch the array after this call.
     /// </summary>
     public void RebuildChannels(AnimationChannel[] newChannels)
     {
         ArgumentNullException.ThrowIfNull(newChannels);
-        CarryOverCurveSlots(newChannels);
-        _channels = newChannels;
-        _segmentHints = new int[newChannels.Length];
+        ValidateUniqueTracks(Id, newChannels);
+        Volatile.Write(ref _snapshot, new ChannelSnapshot(newChannels, new int[newChannels.Length]));
+        Interlocked.Increment(ref _channelRevision);
     }
 
     /// <summary>
-    /// Copies the resolved curve slot of each outgoing curve channel onto the
-    /// incoming channel naming the same curve. Identity is the
-    /// <see cref="CurveId"/>, not the position: streaming reorders and extends
-    /// tracks, so an index would bind the wrong curve.
-    /// </summary>
-    private void CarryOverCurveSlots(AnimationChannel[] newChannels)
-    {
-        AnimationChannel[] outgoing = _channels;
-        Dictionary<CurveId, int>? boundSlots = null;
-
-        for (int i = 0; i < outgoing.Length; i++)
-        {
-            AnimationChannel channel = outgoing[i];
-            if (channel.CurveSlot < 0 || !channel.TargetCurveId.HasValue)
-            {
-                continue;
-            }
-
-            boundSlots ??= new Dictionary<CurveId, int>();
-            boundSlots[channel.TargetCurveId.Value] = channel.CurveSlot;
-        }
-
-        if (boundSlots is null)
-        {
-            return;
-        }
-
-        for (int i = 0; i < newChannels.Length; i++)
-        {
-            AnimationChannel incoming = newChannels[i];
-            if (incoming.Target != ChannelTarget.Curve || !incoming.TargetCurveId.HasValue)
-            {
-                continue;
-            }
-
-            if (boundSlots.TryGetValue(incoming.TargetCurveId.Value, out int slot) && slot >= 0)
-            {
-                newChannels[i] = incoming.WithBoundSlot(slot);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Binds curve slots against a layout and validates bone indices against a
-    /// rig. Missing curve ids stay unbound (sampling fails loudly with a code);
-    /// out-of-range bones fail here, never mid-frame. Idempotent.
+    /// Validates bone indices against a rig and checks that every curve channel
+    /// names a curve. Does not mutate the clip: curve slots are resolved by the
+    /// runtime that owns the evaluation (see <see cref="ClipMotionNode"/>), so one
+    /// clip can be shared by controllers with different curve layouts.
     /// </summary>
     public void Bind(in MotionBindingContext context)
     {
-        AnimationChannel[] channels = _channels;
+        AnimationChannel[] channels = Volatile.Read(ref _snapshot).Channels;
         for (int i = 0; i < channels.Length; i++)
         {
             AnimationChannel channel = channels[i];
@@ -527,13 +448,33 @@ public sealed class AnimationClip
             {
                 AnimationThrowHelper.ThrowValidation(AnimationErrorCode.ValidationClipDegenerateData, $"Curve channel {i} in '{Id}' names no curve.");
             }
+        }
+    }
 
-            if (context.CurveLayout is not null
-                && channel.Target == ChannelTarget.Curve
-                && channel.TargetCurveId.HasValue
-                && context.CurveLayout.TryGetValue(channel.TargetCurveId.Value, out int slot))
+    private static void ValidateUniqueTracks(ClipId id, AnimationChannel[] channels)
+    {
+        var boneTracks = new HashSet<(int Bone, ChannelTarget Target)>();
+        var curveTracks = new HashSet<CurveId>();
+        for (int i = 0; i < channels.Length; i++)
+        {
+            AnimationChannel channel = channels[i];
+            if (channel.Target == ChannelTarget.Curve)
             {
-                channels[i] = channel.WithBoundSlot(slot);
+                if (channel.TargetCurveId is { } curve && !curveTracks.Add(curve))
+                {
+                    AnimationThrowHelper.ThrowValidation(
+                        AnimationErrorCode.ValidationClipDuplicateTrack,
+                        $"Clip '{id}' declares curve '{curve}' twice.");
+                }
+
+                continue;
+            }
+
+            if (!boneTracks.Add((channel.BoneIndex, channel.Target)))
+            {
+                AnimationThrowHelper.ThrowValidation(
+                    AnimationErrorCode.ValidationClipDuplicateTrack,
+                    $"Clip '{id}' declares bone {channel.BoneIndex} target {channel.Target} twice.");
             }
         }
     }
@@ -556,22 +497,40 @@ public sealed class AnimationClip
     }
 
     /// <summary>
+    /// Samples all channels into a frame with dictionary-based curve resolution.
+    /// Equivalent to <see cref="Sample(float, AnimationFrame, bool, ReadOnlySpan{CurveHandle})"/>
+    /// with no pre-resolved handles.
+    /// </summary>
+    [SkipLocalsInit]
+    public void Sample(float time, AnimationFrame outFrame, bool isLooping = true) =>
+        Sample(time, outFrame, isLooping, default);
+
+    /// <summary>
     /// Samples all channels into a frame.
     ///
     /// Each channel keeps a persistent segment hint in a buffer sized alongside
     /// the channel array, so a clip evaluated frame after frame resolves every
     /// track's key segment in constant time instead of re-searching the key times
-    /// from scratch. The buffer is swapped and resized with the channels by
+    /// from scratch. Channels and hints are published as one immutable snapshot by
     /// <see cref="RebuildChannels"/>, so index <c>i</c> always names channel
-    /// <c>i</c>'s hint.
+    /// <c>i</c>'s hint even while a streaming merge swaps the set.
     ///
     /// Hints are a private cache, not shared state: a hint is verified against
     /// the key times before use, so sampling the same clip from two threads
     /// produces identical output — the worst a racing hint can cost is a slower
-    /// search.
+    /// search. <see cref="Bind"/> does not mutate the clip, so it is safe to call
+    /// while another thread samples.
     /// </summary>
+    /// <param name="time">Clip time; wrapped or clamped by <paramref name="isLooping"/>.</param>
+    /// <param name="outFrame">Destination frame; only channels present in the clip are written.</param>
+    /// <param name="isLooping">Whether time wraps at the clip end.</param>
+    /// <param name="curveHandles">
+    /// Optional per-channel resolved curve slots, indexed like <see cref="Channels"/>.
+    /// An empty span or an invalid handle falls back to a layout lookup by
+    /// <see cref="AnimationChannel.TargetCurveId"/>.
+    /// </param>
     [SkipLocalsInit]
-    public void Sample(float time, AnimationFrame outFrame, bool isLooping = true)
+    public void Sample(float time, AnimationFrame outFrame, bool isLooping, ReadOnlySpan<CurveHandle> curveHandles)
     {
         ArgumentNullException.ThrowIfNull(outFrame);
         AnimationTelemetry.RecordClipSampled();
@@ -585,8 +544,11 @@ public sealed class AnimationClip
         Span<Quat> rotations = outFrame.GetRotations();
         Span<Vec3> scales = outFrame.GetScales();
 
-        AnimationChannel[] channels = _channels;
-        int[] hints = _segmentHints;
+        ChannelSnapshot snapshot = Volatile.Read(ref _snapshot);
+        AnimationChannel[] channels = snapshot.Channels;
+        int[] hints = snapshot.Hints;
+        bool handlesMatch = curveHandles.Length == channels.Length;
+        PrevalidateCurveTargets(channels, curveHandles, handlesMatch, outFrame);
 
         for (int i = 0; i < channels.Length; i++)
         {
@@ -612,20 +574,77 @@ public sealed class AnimationClip
                 case ChannelTarget.Curve:
                     if (channel.TargetCurveId.HasValue)
                     {
-                        if (channel.CurveSlot >= 0)
+                        if (handlesMatch)
                         {
-                            outFrame.Curves.Write(new CurveHandle(channel.CurveSlot), component[0]);
+                            CurveHandle handle = curveHandles[i];
+                            if (handle.IsValid)
+                            {
+                                outFrame.Curves.Write(in handle, component[0]);
+                                break;
+                            }
                         }
-                        else
-                        {
-                            outFrame.Curves.Write(channel.TargetCurveId.Value, component[0]);
-                        }
+
+                        outFrame.Curves.Write(channel.TargetCurveId.Value, component[0]);
                     }
 
                     break;
                 default:
                     AnimationThrowHelper.ThrowUnreachable();
                     break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fails before any channel is written when a curve target cannot be
+    /// stored in the destination frame, so a bad call never leaves a
+    /// half-sampled pose behind.
+    /// </summary>
+    private static void PrevalidateCurveTargets(AnimationChannel[] channels, ReadOnlySpan<CurveHandle> curveHandles, bool handlesMatch, AnimationFrame outFrame)
+    {
+        bool needsIdLookup = !handlesMatch;
+        bool hasCurveTarget = false;
+        int curveCount = outFrame.Curves.Count;
+
+        for (int i = 0; i < channels.Length; i++)
+        {
+            AnimationChannel channel = channels[i];
+            if (channel.Target != ChannelTarget.Curve || !channel.TargetCurveId.HasValue)
+            {
+                continue;
+            }
+
+            hasCurveTarget = true;
+            if (handlesMatch && curveHandles[i].IsValid)
+            {
+                CurveHandle handle = curveHandles[i];
+                if (handle.Slot >= curveCount)
+                {
+                    AnimationThrowHelper.ThrowValidation(
+                        AnimationErrorCode.ValidationInvalidArgument,
+                        $"Curve slot {handle.Slot} is outside the frame's {curveCount} curve channels.");
+                }
+            }
+            else
+            {
+                needsIdLookup = true;
+            }
+        }
+
+        if (!hasCurveTarget || !needsIdLookup)
+        {
+            return;
+        }
+
+        for (int i = 0; i < channels.Length; i++)
+        {
+            AnimationChannel channel = channels[i];
+            if (channel.Target == ChannelTarget.Curve
+                && channel.TargetCurveId.HasValue
+                && (!handlesMatch || !curveHandles[i].IsValid)
+                && !outFrame.Curves.TryResolveHandle(channel.TargetCurveId.Value, out _))
+            {
+                AnimationThrowHelper.ThrowCurveNotFound(channel.TargetCurveId.Value);
             }
         }
     }

@@ -1,4 +1,4 @@
-namespace Axrone.Simd;
+namespace Axrone.Numeric.Soa;
 
 /// <summary>
 /// Per-thread scratch arena for temporary vector/quaternion/matrix results. Slots are

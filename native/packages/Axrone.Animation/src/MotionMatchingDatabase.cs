@@ -1,5 +1,7 @@
 namespace Axrone.Animation;
 
+using System.Collections.Frozen;
+
 using Axrone.Numeric;
 
 /// <summary>
@@ -65,14 +67,17 @@ public sealed class MotionMatchingDatabase
                 continue;
             }
 
-            HashSet<string>? tags = clip.Tags.Count > 0
-                ? new HashSet<string>(clip.Tags, StringComparer.Ordinal)
+            IReadOnlySet<string>? tags = clip.Tags.Count > 0
+                ? clip.Tags.ToFrozenSet(StringComparer.Ordinal)
                 : null;
 
             int steps = Math.Max(1, (int)MathF.Ceiling(clip.Duration / sampleInterval));
             for (int step = 0; step <= steps; step++)
             {
                 float time = MathF.Min(step * sampleInterval, clip.Duration);
+                // Sample only writes the channels this clip owns; without a reset,
+                // bones animated by a previous clip would leak into this candidate.
+                frame.ResetToRest(rig);
                 clip.Sample(time, frame, isLooping: false);
 
                 Vec3 position = frame.ReadTranslations()[0];

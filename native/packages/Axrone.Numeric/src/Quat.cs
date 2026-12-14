@@ -600,7 +600,7 @@ public struct Quat :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static float Dot(Quat left, Quat right)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             return Vector128.Dot(left.AsVector128(), right.AsVector128());
         }
@@ -629,7 +629,7 @@ public struct Quat :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public readonly Quat Conjugate()
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             Vector128<float> mask = Vector128.Create(-0.0f, -0.0f, -0.0f, 0.0f);
             return FromVector128(Vector128.Xor(AsVector128(), mask));
@@ -1032,6 +1032,86 @@ public struct Quat :
         );
     }
 
+    // Coefficients of the fitted half-angle ratio h(v) = (2*asin(sqrt(v)))^2 / v on
+    // v in [0, 0.5], and of sinc(z) = sin(sqrt(z))/sqrt(z) on z in [0, (pi/2)^2],
+    // both fitted in the squared argument so no angle is ever formed.
+    private const float HalfAngleH0 = 3.99999976f;
+    private const float HalfAngleH1 = 1.33337176f;
+    private const float HalfAngleH2 = 0.709566057f;
+    private const float HalfAngleH3 = 0.480552256f;
+    private const float HalfAngleH4 = 0.154234052f;
+    private const float HalfAngleH5 = 0.901543558f;
+    private const float HalfAngleH6 = -1.11067915f;
+    private const float HalfAngleH7 = 1.30524814f;
+    private const float SincS1 = -0.166666582f;
+    private const float SincS2 = 0.00833305065f;
+    private const float SincS3 = -0.000198090493f;
+    private const float SincS4 = 2.60517118e-06f;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float HalfAngleOmegaSquared(float v)
+    {
+        float h = HalfAngleH7;
+        h = (h * v) + HalfAngleH6;
+        h = (h * v) + HalfAngleH5;
+        h = (h * v) + HalfAngleH4;
+        h = (h * v) + HalfAngleH3;
+        h = (h * v) + HalfAngleH2;
+        h = (h * v) + HalfAngleH1;
+        h = (h * v) + HalfAngleH0;
+        return v * h;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float Sinc(float z)
+    {
+        float s = SincS4;
+        s = (s * z) + SincS3;
+        s = (s * z) + SincS2;
+        s = (s * z) + SincS1;
+        return (s * z) + 1.0f;
+    }
+
+    /// <summary>
+    /// Fast spherical interpolation for unit inputs: the sinc ratio form needs no
+    /// acos and no sin, and the shared sinc(Omega) factor cancels most of the
+    /// angle error. Approximation of <see cref="Slerp(Quat, Quat, float)"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    public static Quat SlerpFast(Quat a, Quat b, float t)
+    {
+        t = Math.Clamp(t, 0.0f, 1.0f);
+        float cosTheta = Dot(a, b);
+        Quat target = b;
+        if (cosTheta < 0.0f)
+        {
+            cosTheta = -cosTheta;
+            target = new Quat(-target.X, -target.Y, -target.Z, -target.W);
+        }
+
+        if (cosTheta > 0.9995f)
+        {
+            return Normalize(new Quat(
+                a.X + (t * (target.X - a.X)),
+                a.Y + (t * (target.Y - a.Y)),
+                a.Z + (t * (target.Z - a.Z)),
+                a.W + (t * (target.W - a.W))));
+        }
+
+        float v = 0.5f * (1.0f - cosTheta);
+        float omegaSq = HalfAngleOmegaSquared(v);
+        float invSinc = 1.0f / Sinc(omegaSq);
+        float oneMinusT = 1.0f - t;
+        float w1 = oneMinusT * Sinc(omegaSq * oneMinusT * oneMinusT) * invSinc;
+        float w2 = t * Sinc(omegaSq * t * t) * invSinc;
+
+        return new Quat(
+            (w1 * a.X) + (w2 * target.X),
+            (w1 * a.Y) + (w2 * target.Y),
+            (w1 * a.Z) + (w2 * target.Z),
+            (w1 * a.W) + (w2 * target.W));
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static Quat Squad(Quat p, Quat a, Quat b, Quat q, float t)
     {
@@ -1046,7 +1126,7 @@ public struct Quat :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static Quat operator +(Quat left, Quat right)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             return FromVector128(Vector128.Add(left.AsVector128(), right.AsVector128()));
         }
@@ -1056,7 +1136,7 @@ public struct Quat :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static Quat operator -(Quat left, Quat right)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             return FromVector128(Vector128.Subtract(left.AsVector128(), right.AsVector128()));
         }
@@ -1083,7 +1163,7 @@ public struct Quat :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static Quat operator *(Quat left, float right)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             return FromVector128(Vector128.Multiply(left.AsVector128(), Vector128.Create(right)));
         }
@@ -1099,7 +1179,7 @@ public struct Quat :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static Quat operator /(Quat left, float right)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             return FromVector128(Vector128.Divide(left.AsVector128(), Vector128.Create(right)));
         }
@@ -1110,7 +1190,7 @@ public struct Quat :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static Quat operator -(Quat value)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             return FromVector128(Vector128.Negate(value.AsVector128()));
         }
@@ -1124,7 +1204,7 @@ public struct Quat :
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool operator ==(Quat left, Quat right)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             return Vector128.EqualsAll(left.AsVector128(), right.AsVector128());
         }
@@ -1161,7 +1241,7 @@ public struct Quat :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static Quat IsNaN(Quat quaternion)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             return FromVector128(Vector128.IsNaN(quaternion.AsVector128()));
         }
@@ -1194,7 +1274,7 @@ public struct Quat :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static Quat IsZero(Quat quaternion)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             return FromVector128(Vector128.Equals(quaternion.AsVector128(), Vector128<float>.Zero));
         }
@@ -1237,7 +1317,7 @@ public struct Quat :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public readonly bool BitEquals(Quat other)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             Vector128<int> left = AsVector128().AsInt32();
             Vector128<int> right = other.AsVector128().AsInt32();

@@ -1,5 +1,7 @@
 namespace Axrone.Batching;
 
+using Axrone.Simd;
+
 /// <summary>
 /// Batch vector kernels: quaternion product, dot, cross, normalization.
 /// </summary>
@@ -61,7 +63,7 @@ public static unsafe partial class SimdBatchKernels
 
         // No 512-bit tier: it measured identical to 256-bit here while carrying the same
         // downclock risk that regressed IntegrateVelocity ~2x; see GeometryKernelBenchmarks.
-        if (Vector256.IsHardwareAccelerated && count - index >= 8)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated && count - index >= 8)
         {
             nuint step = 8, limit = count - step + 1;
             for (; index < limit; index += step)
@@ -106,7 +108,7 @@ public static unsafe partial class SimdBatchKernels
             }
         }
 
-        if (Vector128.IsHardwareAccelerated && count - index >= 4)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated && count - index >= 4)
         {
             nuint step = 4, limit = count - step + 1;
             for (; index < limit; index += step)

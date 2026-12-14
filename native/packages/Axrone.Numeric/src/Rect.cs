@@ -271,7 +271,7 @@ public struct Rect :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static bool operator ==(Rect left, Rect right)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             ref float l = ref Unsafe.AsRef(in left.X);
             ref float r = ref Unsafe.AsRef(in right.X);

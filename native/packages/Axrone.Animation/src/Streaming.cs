@@ -1,8 +1,9 @@
 namespace Axrone.Animation;
 
-using System.Collections.ObjectModel;
+using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading.Tasks;
 
 /// <summary>Merge policy for an ingested chunk.</summary>
 public enum MergeMode
@@ -78,323 +79,133 @@ public sealed partial class ChunkJsonSerializerContext : JsonSerializerContext
 {
 }
 
-/// <summary>
-/// One chunk fetch request, self-ordering: active before preload, then weight
-/// descending, then start time. The scheduler relies on this for sorted output.
-/// </summary>
-public readonly record struct ChunkRequest(string ChunkId, ClipId ClipId, float StartTime, float Weight, bool IsPreload, ChunkKey Key)
-    : IComparable<ChunkRequest>
-{
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int CompareTo(ChunkRequest other)
-    {
-        if (IsPreload != other.IsPreload)
-        {
-            return IsPreload ? 1 : -1;
-        }
-
-        int byWeight = other.Weight.CompareTo(Weight);
-        if (byWeight != 0)
-        {
-            return byWeight;
-        }
-
-        return StartTime.CompareTo(other.StartTime);
-    }
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool operator <(ChunkRequest left, ChunkRequest right) => left.CompareTo(right) < 0;
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool operator <=(ChunkRequest left, ChunkRequest right) => left.CompareTo(right) <= 0;
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool operator >(ChunkRequest left, ChunkRequest right) => left.CompareTo(right) > 0;
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool operator >=(ChunkRequest left, ChunkRequest right) => left.CompareTo(right) >= 0;
-}
-
-/// <summary>
-/// Allocation-free chunk identity: (clip, version). The scheduler tracks these
-/// by value and only materializes the string id for genuinely new requests —
-/// steady-state scheduling allocates nothing. Formats as <c>clip:v:index</c>
-/// into char or UTF-8 spans without transcoding.
-/// </summary>
-public readonly record struct ChunkKey(ClipId Clip, int Version) : ISpanFormattable, IUtf8SpanFormattable
-{
-    /// <summary>Separator between clip and version.</summary>
-    private static ReadOnlySpan<char> Separator => ":v:";
-
-    /// <inheritdoc/>
-    public bool TryFormat(Span<char> destination, out int charsWritten, ReadOnlySpan<char> format = default, IFormatProvider? provider = null)
-    {
-        charsWritten = 0;
-        ReadOnlySpan<char> separator = Separator;
-        if (!Clip.TryFormat(destination, out int clipWritten, format, provider))
-        {
-            return false;
-        }
-
-        if (destination.Length < clipWritten + separator.Length)
-        {
-            return false;
-        }
-
-        separator.CopyTo(destination[clipWritten..]);
-        int offset = clipWritten + separator.Length;
-        if (!Version.TryFormat(destination[offset..], out int versionWritten, format, provider))
-        {
-            return false;
-        }
-
-        charsWritten = offset + versionWritten;
-        return true;
-    }
-
-    /// <inheritdoc/>
-    public string ToString(string? format, IFormatProvider? formatProvider)
-    {
-        Span<char> buffer = stackalloc char[64];
-        return TryFormat(buffer, out int written, format, formatProvider)
-            ? new string(buffer[..written])
-            : $"{Clip.Value}:v:{Version}";
-    }
-
-    /// <inheritdoc/>
-    public override string ToString() => ToString(null, null);
-
-    /// <inheritdoc/>
-    public bool TryFormat(Span<byte> utf8Destination, out int bytesWritten, ReadOnlySpan<char> format = default, IFormatProvider? provider = null)
-    {
-        bytesWritten = 0;
-        if (!Clip.TryFormat(utf8Destination, out int clipWritten, format, provider))
-        {
-            return false;
-        }
-
-        ReadOnlySpan<byte> separator = ":v:"u8;
-        if (utf8Destination.Length < clipWritten + separator.Length)
-        {
-            return false;
-        }
-
-        separator.CopyTo(utf8Destination[clipWritten..]);
-        int offset = clipWritten + separator.Length;
-        if (!System.Buffers.Text.Utf8Formatter.TryFormat(Version, utf8Destination[offset..], out int versionWritten))
-        {
-            return false;
-        }
-
-        bytesWritten = offset + versionWritten;
-        return true;
-    }
-}
-
-/// <summary>Fetch lifecycle of one chunk.</summary>
-public enum ChunkStatus
-{
-    /// <summary>Never requested (or reset).</summary>
-    Unrequested = 0,
-
-    /// <summary>Requested, awaiting load.</summary>
-    Requested = 1,
-
-    /// <summary>Loaded; never rescheduled.</summary>
-    Loaded = 2,
-
-    /// <summary>Failed; rescheduled only after reset.</summary>
-    Failed = 3,
-}
-
-/// <summary>Chunk fetch scheduler: active chunks first, preload window behind.</summary>
-public sealed class StreamingScheduler
-{
-    private readonly Dictionary<ChunkKey, ChunkStatus> _states = new();
-    private readonly Lock _gate = new();
-
-    /// <summary>Marks a chunk loaded.</summary>
-    public void MarkLoaded(ChunkKey key)
-    {
-        lock (_gate)
-        {
-            _states[key] = ChunkStatus.Loaded;
-        }
-    }
-
-    /// <summary>Marks a chunk failed (eligible for retry after reset).</summary>
-    public void MarkFailed(ChunkKey key)
-    {
-        lock (_gate)
-        {
-            _states[key] = ChunkStatus.Failed;
-        }
-    }
-
-    /// <summary>Forgets all chunk states.</summary>
-    public void Reset(ChunkKey key)
-    {
-        lock (_gate)
-        {
-            _states.Remove(key);
-        }
-    }
-
-    /// <summary>Whether a key is eligible for (re)scheduling.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool IsSchedulable(ChunkKey key) =>
-        !_states.TryGetValue(key, out ChunkStatus status) || status == ChunkStatus.Unrequested;
-
-    /// <summary>Binary-search insertion point (shifts still cost O(n); search is O(log n)).</summary>
-    private static void InsertSorted(Collection<ChunkRequest> requests, in ChunkRequest request)
-    {
-        int low = 0;
-        int high = requests.Count - 1;
-        while (low <= high)
-        {
-            int mid = low + ((high - low) >> 1);
-            if (requests[mid].CompareTo(request) <= 0)
-            {
-                low = mid + 1;
-            }
-            else
-            {
-                high = mid - 1;
-            }
-        }
-
-        requests.Insert(low, request);
-    }
-
-    /// <summary>
-    /// Appends active and preload chunk requests to a caller-owned collection,
-    /// kept sorted (active first, then weight, then start). Steady-state calls
-    /// allocate nothing: membership probes use the by-value key, and the string
-    /// id materializes only for genuinely new requests.
-    /// </summary>
-    public void Schedule(
-        ReadOnlySpan<(ClipId Clip, float Time, float Weight)> activities,
-        float chunkDuration,
-        float preloadWindow,
-        Collection<ChunkRequest> outRequests)
-    {
-        ArgumentNullException.ThrowIfNull(outRequests);
-        if (chunkDuration <= 0.0f)
-        {
-            AnimationThrowHelper.ThrowValidation(AnimationErrorCode.ValidationInvalidArgument, "Chunk duration must be positive.");
-        }
-
-        lock (_gate)
-        {
-            for (int i = 0; i < activities.Length; i++)
-            {
-                (ClipId clip, float time, float weight) = activities[i];
-                int currentIndex = (int)(time / chunkDuration);
-                var activeKey = new ChunkKey(clip, currentIndex);
-
-                if (IsSchedulable(activeKey))
-                {
-                    InsertSorted(outRequests, new ChunkRequest($"{clip.Value}:v:{currentIndex}", clip, currentIndex * chunkDuration, weight, false, activeKey));
-                    _states[activeKey] = ChunkStatus.Requested;
-                }
-
-                int preloadIndex = (int)((time + preloadWindow) / chunkDuration);
-                if (preloadIndex != currentIndex)
-                {
-                    var preloadKey = new ChunkKey(clip, preloadIndex);
-                    if (IsSchedulable(preloadKey))
-                    {
-                        InsertSorted(outRequests, new ChunkRequest($"{clip.Value}:v:{preloadIndex}", clip, preloadIndex * chunkDuration, weight * AnimationConstants.PreloadWeightFactor, true, preloadKey));
-                        _states[preloadKey] = ChunkStatus.Requested;
-                    }
-                }
-            }
-        }
-    }
-
-    /// <summary>
-    /// Zero-allocation batch scheduling into a caller-owned span. Appends unsorted,
-    /// sorts the written prefix once, and returns the count — no heap, no wrappers.
-    /// Truncates (never overflows) when the destination is too small.
-    /// </summary>
-    public int Schedule(
-        ReadOnlySpan<(ClipId Clip, float Time, float Weight)> activities,
-        float chunkDuration,
-        float preloadWindow,
-        Span<ChunkRequest> destination)
-    {
-        if (chunkDuration <= 0.0f)
-        {
-            AnimationThrowHelper.ThrowValidation(AnimationErrorCode.ValidationInvalidArgument, "Chunk duration must be positive.");
-        }
-
-        int written = 0;
-        lock (_gate)
-        {
-            for (int i = 0; i < activities.Length; i++)
-            {
-                (ClipId clip, float time, float weight) = activities[i];
-                int currentIndex = (int)(time / chunkDuration);
-                var activeKey = new ChunkKey(clip, currentIndex);
-
-                if (IsSchedulable(activeKey))
-                {
-                    if (written < destination.Length)
-                    {
-                        destination[written++] = new ChunkRequest($"{clip.Value}:v:{currentIndex}", clip, currentIndex * chunkDuration, weight, false, activeKey);
-                    }
-
-                    _states[activeKey] = ChunkStatus.Requested;
-                }
-
-                int preloadIndex = (int)((time + preloadWindow) / chunkDuration);
-                if (preloadIndex != currentIndex)
-                {
-                    var preloadKey = new ChunkKey(clip, preloadIndex);
-                    if (IsSchedulable(preloadKey))
-                    {
-                        if (written < destination.Length)
-                        {
-                            destination[written++] = new ChunkRequest($"{clip.Value}:v:{preloadIndex}", clip, preloadIndex * chunkDuration, weight * AnimationConstants.PreloadWeightFactor, true, preloadKey);
-                        }
-
-                        _states[preloadKey] = ChunkStatus.Requested;
-                    }
-                }
-            }
-        }
-
-        if (written > 1)
-        {
-            destination[..written].Sort();
-        }
-
-        return written;
-    }
-}
-
 /// <summary>Chunk codec: bytes to payload with version and shape validation.</summary>
 public static class ChunkCodec
 {
+    /// <summary>Maximum accepted chunk payload; larger inputs are rejected before parsing.</summary>
+    public const int MaxPayloadBytes = 4 * 1024 * 1024;
+
     /// <summary>Decodes and validates a payload.</summary>
     public static ChunkPayloadDto Decode(ReadOnlySpan<byte> json)
     {
+        if (json.Length > MaxPayloadBytes)
+        {
+            AnimationThrowHelper.ThrowStreaming(
+                AnimationErrorCode.StreamingChunkIncompatible,
+                $"Chunk payload {json.Length} bytes exceeds the {MaxPayloadBytes}-byte limit.");
+        }
+
         ChunkPayloadDto? payload;
         try
         {
             payload = JsonSerializer.Deserialize(json, ChunkJsonSerializerContext.Default.ChunkPayloadDto);
         }
-        catch (JsonException ex)
+        catch (Exception ex) when (ex is JsonException or NotSupportedException)
         {
             AnimationThrowHelper.ThrowStreaming(AnimationErrorCode.StreamingChunkCorrupt, $"Chunk JSON corrupt: {ex.Message}");
             throw new UnreachableException();
         }
 
+        return Validate(payload);
+    }
+
+    /// <summary>
+    /// Decodes and validates a payload from a stream without blocking the caller,
+    /// honoring cancellation. The byte cap is enforced up front for seekable
+    /// streams and continuously while reading otherwise, so a non-seekable
+    /// source cannot force an unbounded allocation.
+    /// </summary>
+    public static async ValueTask<ChunkPayloadDto> DecodeAsync(Stream json, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+        if (json.CanSeek && json.Length - json.Position > MaxPayloadBytes)
+        {
+            AnimationThrowHelper.ThrowStreaming(
+                AnimationErrorCode.StreamingChunkIncompatible,
+                $"Chunk payload exceeds the {MaxPayloadBytes}-byte limit.");
+        }
+
+        using Stream limited = new PayloadLimitStream(json, MaxPayloadBytes);
+        ChunkPayloadDto? payload;
+        try
+        {
+            payload = await JsonSerializer.DeserializeAsync(
+                limited,
+                ChunkJsonSerializerContext.Default.ChunkPayloadDto,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (StreamingException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException)
+        {
+            if (ex.InnerException is StreamingException streaming)
+            {
+                throw streaming;
+            }
+
+            AnimationThrowHelper.ThrowStreaming(AnimationErrorCode.StreamingChunkCorrupt, $"Chunk JSON corrupt: {ex.Message}");
+            throw new UnreachableException();
+        }
+
+        return Validate(payload);
+    }
+
+    /// <summary>Counts bytes read and fails the decode once the payload cap is exceeded.</summary>
+    private sealed class PayloadLimitStream(Stream inner, int maxBytes) : Stream
+    {
+        private long _totalRead;
+
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => inner.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => inner.Length;
+        public override long Position { get => inner.Position; set => inner.Position = value; }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int read = inner.Read(buffer, offset, count);
+            Count(read);
+            return read;
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            int read = inner.Read(buffer);
+            Count(read);
+            return read;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int read = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            Count(read);
+            return read;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        private void Count(int read)
+        {
+            _totalRead += read;
+            if (_totalRead > maxBytes)
+            {
+                AnimationThrowHelper.ThrowStreaming(
+                    AnimationErrorCode.StreamingChunkIncompatible,
+                    $"Chunk payload exceeds the {maxBytes}-byte limit.");
+            }
+        }
+    }
+
+    private static ChunkPayloadDto Validate(ChunkPayloadDto? payload)
+    {
         if (payload == null)
         {
             AnimationThrowHelper.ThrowStreaming(AnimationErrorCode.StreamingChunkCorrupt, "Chunk JSON decoded to null.");
@@ -580,31 +391,44 @@ public static class ChunkCodec
         int stride = baseChannel.Stride;
         ReadOnlySpan<float> baseTimes = baseChannel.KeyTimes;
         ReadOnlySpan<float> baseValues = baseChannel.KeyValues;
+        ReadOnlySpan<float> chunkValues = chunkChannel.KeyValues;
 
-        var entries = new List<(float Time, float[] Values)>(baseTimes.Length + chunkTimes.Length);
+        int kept = 0;
         for (int i = 0; i < baseTimes.Length; i++)
         {
-            float time = baseTimes[i];
-            if (time < start || time > end)
+            if (baseTimes[i] < start || baseTimes[i] > end)
             {
-                entries.Add((time, baseValues.Slice(i * stride, stride).ToArray()));
+                kept++;
             }
         }
 
-        ReadOnlySpan<float> chunkValues = chunkChannel.KeyValues;
-        for (int i = 0; i < chunkTimes.Length; i++)
+        // Two exact-size arrays and one merge pass: no per-key copies, no list of
+        // tuples, no sort. Both inputs are already ascending.
+        int total = kept + chunkTimes.Length;
+        var times = new float[total];
+        var values = new float[total * stride];
+        int bi = 0;
+        int ci = 0;
+        for (int w = 0; w < total; w++)
         {
-            entries.Add((chunkTimes[i], chunkValues.Slice(i * stride, stride).ToArray()));
-        }
+            while (bi < baseTimes.Length && baseTimes[bi] >= start && baseTimes[bi] <= end)
+            {
+                bi++;
+            }
 
-        entries.Sort(static (a, b) => a.Time.CompareTo(b.Time));
-
-        var times = new float[entries.Count];
-        var values = new float[entries.Count * stride];
-        for (int i = 0; i < entries.Count; i++)
-        {
-            times[i] = entries[i].Time;
-            entries[i].Values.AsSpan().CopyTo(values.AsSpan(i * stride, stride));
+            bool takeBase = bi < baseTimes.Length && (ci >= chunkTimes.Length || baseTimes[bi] <= chunkTimes[ci]);
+            if (takeBase)
+            {
+                times[w] = baseTimes[bi];
+                baseValues.Slice(bi * stride, stride).CopyTo(values.AsSpan(w * stride, stride));
+                bi++;
+            }
+            else
+            {
+                times[w] = chunkTimes[ci];
+                chunkValues.Slice(ci * stride, stride).CopyTo(values.AsSpan(w * stride, stride));
+                ci++;
+            }
         }
 
         return new AnimationChannel(
@@ -626,166 +450,4 @@ public static class ChunkCodec
             [.. track.KeyValues]);
 }
 
-/// <summary>Linear keyframe reduction: drops interior keys a straight line predicts.</summary>
-public static class KeyframeOptimizer
-{
-    /// <summary>Optimizes a clip with per-lane tolerances.</summary>
-    public static AnimationClip Optimize(
-        AnimationClip source,
-        float positionTolerance = AnimationConstants.KeyframePosTol,
-        float rotationTolerance = AnimationConstants.KeyframeRotTol,
-        float scaleTolerance = AnimationConstants.KeyframeScaleTol)
-    {
-        ArgumentNullException.ThrowIfNull(source);
 
-        var translations = new List<AnimationChannel>();
-        var rotations = new List<AnimationChannel>();
-        var scales = new List<AnimationChannel>();
-        var curves = new List<AnimationChannel>();
-
-        foreach (AnimationChannel channel in source.Channels)
-        {
-            // Channels are target-validated at construction; the default arms are
-            // provably unreachable and fail loud instead of silently miscoding.
-            float tolerance = channel.Target switch
-            {
-                ChannelTarget.Translation => positionTolerance,
-                ChannelTarget.Rotation => rotationTolerance,
-                ChannelTarget.Scale => scaleTolerance,
-                ChannelTarget.Curve => AnimationConstants.KeyframeCurveTol,
-                _ => throw new UnreachableException(),
-            };
-
-            AnimationChannel reduced = Reduce(channel, tolerance);
-            switch (channel.Target)
-            {
-                case ChannelTarget.Translation: translations.Add(reduced); break;
-                case ChannelTarget.Rotation: rotations.Add(reduced); break;
-                case ChannelTarget.Scale: scales.Add(reduced); break;
-                case ChannelTarget.Curve: curves.Add(reduced); break;
-                default: AnimationThrowHelper.ThrowUnreachable(); break;
-            }
-        }
-
-        var merged = new List<AnimationChannel>(translations.Count + rotations.Count + scales.Count + curves.Count);
-        merged.AddRange(translations);
-        merged.AddRange(rotations);
-        merged.AddRange(scales);
-        merged.AddRange(curves);
-
-        return new AnimationClip(
-            source.Id,
-            source.Duration,
-            merged.ToArray(),
-            [.. source.Events],
-            [.. source.FootContacts],
-            source.Tags);
-    }
-
-    private static AnimationChannel Reduce(AnimationChannel channel, float tolerance)
-    {
-        if (channel.Interpolation != InterpolationMode.Linear)
-        {
-            return channel;
-        }
-
-        ReadOnlySpan<float> times = channel.KeyTimes;
-        ReadOnlySpan<float> values = channel.KeyValues;
-        if (times.Length <= 2)
-        {
-            return channel;
-        }
-
-        int stride = channel.Stride;
-        float[] rentedTimes = ArrayPool<float>.Shared.Rent(times.Length);
-        float[] rentedValues = ArrayPool<float>.Shared.Rent(values.Length);
-
-        try
-        {
-            rentedTimes[0] = times[0];
-            values.Slice(0, stride).CopyTo(rentedValues);
-            int outKeyCount = 1;
-            int anchor = 0;
-
-            // Raw refs skip per-access bounds checks; all indices derive from the
-            // validated stride packing (ctor-verified), so they cannot overrun.
-            ref float timesRef = ref MemoryMarshal.GetReference(times);
-            ref float valuesRef = ref MemoryMarshal.GetReference(values);
-
-            for (int i = 1; i < times.Length - 1; i++)
-            {
-                float t0 = Unsafe.Add(ref timesRef, anchor);
-                float t1 = Unsafe.Add(ref timesRef, i);
-                float t2 = Unsafe.Add(ref timesRef, i + 1);
-
-                if (MathF.Abs(t2 - t0) <= AnimationConstants.SoaEpsilon)
-                {
-                    PushKey(times, values, stride, i, rentedTimes, rentedValues, outKeyCount++);
-                    anchor = i;
-                    continue;
-                }
-
-                float factor = (t1 - t0) / (t2 - t0);
-                bool deviate = false;
-                if (Vector128.IsHardwareAccelerated && stride == 4)
-                {
-                    Vector128<float> v0 = Vector128.LoadUnsafe(ref valuesRef, (nuint)(anchor * stride));
-                    Vector128<float> actual = Vector128.LoadUnsafe(ref valuesRef, (nuint)(i * stride));
-                    Vector128<float> v2 = Vector128.LoadUnsafe(ref valuesRef, (nuint)((i + 1) * stride));
-                    Vector128<float> predicted = v0 + (Vector128.Create(factor) * (v2 - v0));
-                    deviate = Vector128.GreaterThanAny(Vector128.Abs(actual - predicted), Vector128.Create(tolerance));
-                }
-                else
-                {
-                    int anchorOffset = anchor * stride;
-                    int iOffset = i * stride;
-                    int nextOffset = (i + 1) * stride;
-                    for (int s = 0; s < stride; s++)
-                    {
-                        float v0 = Unsafe.Add(ref valuesRef, anchorOffset + s);
-                        float actual = Unsafe.Add(ref valuesRef, iOffset + s);
-                        float v2 = Unsafe.Add(ref valuesRef, nextOffset + s);
-                        float predicted = v0 + (factor * (v2 - v0));
-                        if (MathF.Abs(actual - predicted) > tolerance)
-                        {
-                            deviate = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (deviate)
-                {
-                    PushKey(times, values, stride, i, rentedTimes, rentedValues, outKeyCount++);
-                    anchor = i;
-                }
-            }
-
-            PushKey(times, values, stride, times.Length - 1, rentedTimes, rentedValues, outKeyCount++);
-
-            if (outKeyCount == times.Length)
-            {
-                return channel;
-            }
-
-            var finalTimes = GC.AllocateUninitializedArray<float>(outKeyCount);
-            var finalValues = GC.AllocateUninitializedArray<float>(outKeyCount * stride);
-            rentedTimes.AsSpan(0, outKeyCount).CopyTo(finalTimes);
-            rentedValues.AsSpan(0, outKeyCount * stride).CopyTo(finalValues);
-
-            return new AnimationChannel(channel.BoneIndex, channel.Target, channel.Interpolation, finalTimes, finalValues, channel.TargetCurveId);
-        }
-        finally
-        {
-            ArrayPool<float>.Shared.Return(rentedTimes);
-            ArrayPool<float>.Shared.Return(rentedValues);
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void PushKey(ReadOnlySpan<float> times, ReadOnlySpan<float> values, int stride, int keyIndex, Span<float> outTimes, Span<float> outValues, int writePos)
-    {
-        outTimes[writePos] = times[keyIndex];
-        values.Slice(keyIndex * stride, stride).CopyTo(outValues.Slice(writePos * stride, stride));
-    }
-}

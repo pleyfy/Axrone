@@ -309,7 +309,7 @@ public static class ColorBlending
             }
         }
 
-        if (Vector256.IsHardwareAccelerated && (count - i) >= 2)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated && (count - i) >= 2)
         {
             nuint bound256 = count & ~1u;
             for (; i < bound256; i += 2)
@@ -321,7 +321,7 @@ public static class ColorBlending
             }
         }
 
-        if (Vector128.IsHardwareAccelerated && i < count)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated && i < count)
         {
             for (; i < count; i++)
             {

@@ -56,6 +56,8 @@
     <Project Path="packages/Axrone.Memory/tests/Axrone.Memory.Tests.csproj" />
     <Project Path="packages/Axrone.Numeric/Axrone.Numeric.csproj" />
     <Project Path="packages/Axrone.Numeric/tests/Axrone.Numeric.Tests.csproj" />
+    <Project Path="packages/Axrone.Numeric.Soa/Axrone.Numeric.Soa.csproj" />
+    <Project Path="packages/Axrone.Numeric.Soa/tests/Axrone.Numeric.Soa.Tests.csproj" />
     <Project Path="packages/Axrone.Patterns/Axrone.Patterns.csproj" />
     <Project Path="packages/Axrone.Patterns/tests/Axrone.Patterns.Tests.csproj" />
     <Project Path="packages/Axrone.Profiler/Axrone.Profiler.csproj" />
@@ -135,6 +137,7 @@
     <Project Path="packages/Axrone.Random/benchmarks/Axrone.Random.Benchmarks.csproj" />
     <Project Path="packages/Axrone.Reactive/benchmarks/Axrone.Reactive.Benchmarks.csproj" />
     <Project Path="packages/Axrone.Render.OpenGL/benchmarks/Axrone.Render.OpenGL.Benchmarks.csproj" />
+    <Project Path="packages/Axrone.Simd/benchmarks/Axrone.Simd.Benchmarks.csproj" />
     <Project Path="packages/Axrone.Tween/benchmarks/Axrone.Tween.Benchmarks.csproj" />
   </Folder>
 </Solution>

@@ -1,5 +1,8 @@
 namespace Axrone.Particles;
 
+using System.Buffers;
+using Axrone.Simd;
+
 // 1. Texture Sheet Module (Priority 1100)
 /// <summary>Sprite sheet animation module.</summary>
 public struct TextureSheetModule : IParticleModulePolicy<TextureSheetModule>
@@ -126,13 +129,9 @@ public struct LightsModule : IParticleModulePolicy<LightsModule>
         }
 
         int count = storage.ActiveCount;
-        float* custom2 = storage.Custom2;
         float packed = state.Intensity * state.Range;
 
-        for (int i = 0; i < count; i++)
-        {
-            custom2[i] = packed;
-        }
+        new Span<float>(storage.Custom2, count).Fill(packed);
     }
 }
 
@@ -728,29 +727,53 @@ public struct RotationModule : IParticleModulePolicy<RotationModule>
         ArgumentNullException.ThrowIfNull(storage);
 
         int count = storage.ActiveCount;
+        if (count == 0)
+        {
+            return;
+        }
+
         float dt = context.DeltaTime.Seconds;
-
-        float* rx = storage.RotX;
-        float* ry = storage.RotY;
-        float* rz = storage.RotZ;
-
-        float* wx = storage.AngVelX;
-        float* wy = storage.AngVelY;
-        float* wz = storage.AngVelZ;
 
         float dragX = Math.Clamp(1.0f - (state.AngularDrag.X * dt), 0.0f, 1.0f);
         float dragY = Math.Clamp(1.0f - (state.AngularDrag.Y * dt), 0.0f, 1.0f);
         float dragZ = Math.Clamp(1.0f - (state.AngularDrag.Z * dt), 0.0f, 1.0f);
 
-        for (int i = 0; i < count; i++)
-        {
-            rx[i] += wx[i] * dt;
-            ry[i] += wy[i] * dt;
-            rz[i] += wz[i] * dt;
+        Span<float> rx = new(storage.RotX, count);
+        Span<float> ry = new(storage.RotY, count);
+        Span<float> rz = new(storage.RotZ, count);
+        Span<float> wx = new(storage.AngVelX, count);
+        Span<float> wy = new(storage.AngVelY, count);
+        Span<float> wz = new(storage.AngVelZ, count);
 
-            wx[i] *= dragX;
-            wy[i] *= dragY;
-            wz[i] *= dragZ;
+        if (count >= 8192 && Environment.ProcessorCount > 1)
+        {
+            int workers = Environment.ProcessorCount;
+            Parallel.For(0, workers, w =>
+            {
+                int start = (int)((long)w * count / workers);
+                int length = (int)((long)(w + 1) * count / workers) - start;
+                Span<float> rxChunk = new(storage.RotX + start, length);
+                Span<float> ryChunk = new(storage.RotY + start, length);
+                Span<float> rzChunk = new(storage.RotZ + start, length);
+                Span<float> wxChunk = new(storage.AngVelX + start, length);
+                Span<float> wyChunk = new(storage.AngVelY + start, length);
+                Span<float> wzChunk = new(storage.AngVelZ + start, length);
+                SimdFloat32.Axpy(dt, wxChunk, rxChunk, rxChunk);
+                SimdFloat32.Axpy(dt, wyChunk, ryChunk, ryChunk);
+                SimdFloat32.Axpy(dt, wzChunk, rzChunk, rzChunk);
+                SimdFloat32.Scale(wxChunk, dragX);
+                SimdFloat32.Scale(wyChunk, dragY);
+                SimdFloat32.Scale(wzChunk, dragZ);
+            });
+        }
+        else
+        {
+            SimdFloat32.Axpy(dt, wx, rx, rx);
+            SimdFloat32.Axpy(dt, wy, ry, ry);
+            SimdFloat32.Axpy(dt, wz, rz, rz);
+            SimdFloat32.Scale(wx, dragX);
+            SimdFloat32.Scale(wy, dragY);
+            SimdFloat32.Scale(wz, dragZ);
         }
     }
 }
@@ -936,75 +959,66 @@ public struct VelocityModule : IParticleModulePolicy<VelocityModule>
         float dt = context.DeltaTime.Seconds;
         float halfDtSq = 0.5f * dt * dt;
         float dampFactor = Math.Clamp(1.0f - (state.Damping * dt), 0.0f, 1.0f);
-
-        float* px = storage.PosX;
-        float* py = storage.PosY;
-        float* pz = storage.PosZ;
-
-        float* vx = storage.VelX;
-        float* vy = storage.VelY;
-        float* vz = storage.VelZ;
-
-        float* ax = storage.AccX;
-        float* ay = storage.AccY;
-        float* az = storage.AccZ;
-
         Vec3 g = state.Gravity;
-        int vectorSpan = Vector<float>.Count;
-        int i = 0;
 
-        if (Vector.IsHardwareAccelerated && count >= vectorSpan)
+        // One rented scratch pair reused per axis: total = acc + gravity, then
+        // pos += vel*dt + total*halfDtSq computed as term streams so the
+        // rounding order matches the previous scalar/vector reference exactly
+        // (up to the documented signed-zero edge in the final add).
+        float[] rented = ArrayPool<float>.Shared.Rent(count * 2);
+        try
         {
-            Vector<float> vDt = new(dt);
-            Vector<float> vHalfDtSq = new(halfDtSq);
-            Vector<float> vGx = new(g.X);
-            Vector<float> vGy = new(g.Y);
-            Vector<float> vGz = new(g.Z);
-            Vector<float> vDamp = new(dampFactor);
+            Span<float> total = rented.AsSpan(0, count);
+            Span<float> term = rented.AsSpan(count, count);
+            Span<float> posX = new(storage.PosX, count);
+            Span<float> velX = new(storage.VelX, count);
+            Span<float> accX = new(storage.AccX, count);
+            Span<float> posY = new(storage.PosY, count);
+            Span<float> velY = new(storage.VelY, count);
+            Span<float> accY = new(storage.AccY, count);
+            Span<float> posZ = new(storage.PosZ, count);
+            Span<float> velZ = new(storage.VelZ, count);
+            Span<float> accZ = new(storage.AccZ, count);
 
-            int limit = count - vectorSpan;
-            for (; i <= limit; i += vectorSpan)
+            if (count >= 8192 && Environment.ProcessorCount > 1)
             {
-                Vector<float> totalAx = Vector.Load(ax + i) + vGx;
-                Vector<float> totalAy = Vector.Load(ay + i) + vGy;
-                Vector<float> totalAz = Vector.Load(az + i) + vGz;
-
-                Vector<float> curVx = Vector.Load(vx + i);
-                Vector<float> curVy = Vector.Load(vy + i);
-                Vector<float> curVz = Vector.Load(vz + i);
-
-                Vector<float> curPx = Vector.Load(px + i) + (curVx * vDt) + (totalAx * vHalfDtSq);
-                Vector<float> curPy = Vector.Load(py + i) + (curVy * vDt) + (totalAy * vHalfDtSq);
-                Vector<float> curPz = Vector.Load(pz + i) + (curVz * vDt) + (totalAz * vHalfDtSq);
-
-                curPx.Store(px + i);
-                curPy.Store(py + i);
-                curPz.Store(pz + i);
-
-                curVx = (curVx + (totalAx * vDt)) * vDamp;
-                curVy = (curVy + (totalAy * vDt)) * vDamp;
-                curVz = (curVz + (totalAz * vDt)) * vDamp;
-
-                curVx.Store(vx + i);
-                curVy.Store(vy + i);
-                curVz.Store(vz + i);
+                int workers = Environment.ProcessorCount;
+                Parallel.For(0, workers, w =>
+                {
+                    int start = (int)((long)w * count / workers);
+                    int length = (int)((long)(w + 1) * count / workers) - start;
+                    IntegrateAxis(
+                        new Span<float>(storage.PosX + start, length), new Span<float>(storage.VelX + start, length), new Span<float>(storage.AccX + start, length),
+                        rented.AsSpan(start, length), rented.AsSpan(count + start, length), dt, halfDtSq, g.X, dampFactor);
+                    IntegrateAxis(
+                        new Span<float>(storage.PosY + start, length), new Span<float>(storage.VelY + start, length), new Span<float>(storage.AccY + start, length),
+                        rented.AsSpan(start, length), rented.AsSpan(count + start, length), dt, halfDtSq, g.Y, dampFactor);
+                    IntegrateAxis(
+                        new Span<float>(storage.PosZ + start, length), new Span<float>(storage.VelZ + start, length), new Span<float>(storage.AccZ + start, length),
+                        rented.AsSpan(start, length), rented.AsSpan(count + start, length), dt, halfDtSq, g.Z, dampFactor);
+                });
+            }
+            else
+            {
+                IntegrateAxis(posX, velX, accX, total, term, dt, halfDtSq, g.X, dampFactor);
+                IntegrateAxis(posY, velY, accY, total, term, dt, halfDtSq, g.Y, dampFactor);
+                IntegrateAxis(posZ, velZ, accZ, total, term, dt, halfDtSq, g.Z, dampFactor);
             }
         }
-
-        for (; i < count; i++)
+        finally
         {
-            float totalAx = ax[i] + g.X;
-            float totalAy = ay[i] + g.Y;
-            float totalAz = az[i] + g.Z;
-
-            px[i] += (vx[i] * dt) + (totalAx * halfDtSq);
-            py[i] += (vy[i] * dt) + (totalAy * halfDtSq);
-            pz[i] += (vz[i] * dt) + (totalAz * halfDtSq);
-
-            vx[i] = (vx[i] + (totalAx * dt)) * dampFactor;
-            vy[i] = (vy[i] + (totalAy * dt)) * dampFactor;
-            vz[i] = (vz[i] + (totalAz * dt)) * dampFactor;
+            ArrayPool<float>.Shared.Return(rented);
         }
+    }
+
+    private static void IntegrateAxis(Span<float> pos, Span<float> vel, Span<float> acc, Span<float> total, Span<float> term, float dt, float halfDtSq, float gravity, float dampFactor)
+    {
+        SimdFloat32.TransformLinear(acc, 1f, gravity, total);
+        SimdFloat32.TransformLinear(total, halfDtSq, 0f, term);
+        SimdFloat32.Axpy(dt, vel, term, term);
+        SimdFloat32.Axpy(1f, term, pos, pos);
+        SimdFloat32.Axpy(dt, total, vel, vel);
+        SimdFloat32.Scale(vel, dampFactor);
     }
 }
 

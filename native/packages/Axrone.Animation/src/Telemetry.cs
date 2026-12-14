@@ -11,21 +11,48 @@ public static class AnimationTelemetry
     private static readonly Counter<long> s_ikIterations = s_meter.CreateCounter<long>("animation.ik_iterations");
     private static readonly Histogram<double> s_evaluationLatencyMs = s_meter.CreateHistogram<double>("animation.eval_latency_ms");
 
+    /// <summary>Whether latency recording is currently observed by a listener.</summary>
+    internal static bool LatencyEnabled => s_evaluationLatencyMs.Enabled;
+
     /// <summary>Records one composed frame.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void RecordFrameEvaluated() => s_framesEvaluated.Add(1);
+    public static void RecordFrameEvaluated()
+    {
+        if (s_framesEvaluated.Enabled)
+        {
+            s_framesEvaluated.Add(1);
+        }
+    }
 
     /// <summary>Records one sampled clip.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void RecordClipSampled() => s_clipsSampled.Add(1);
+    public static void RecordClipSampled()
+    {
+        if (s_clipsSampled.Enabled)
+        {
+            s_clipsSampled.Add(1);
+        }
+    }
 
     /// <summary>Records IK iterations.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void RecordIkIterations(int iterations) => s_ikIterations.Add(Math.Max(0, iterations));
+    public static void RecordIkIterations(int iterations)
+    {
+        if (s_ikIterations.Enabled)
+        {
+            s_ikIterations.Add(Math.Max(0, iterations));
+        }
+    }
 
     /// <summary>Records evaluation latency.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void RecordEvaluationLatency(double elapsedMs) => s_evaluationLatencyMs.Record(elapsedMs);
+    public static void RecordEvaluationLatency(double elapsedMs)
+    {
+        if (s_evaluationLatencyMs.Enabled)
+        {
+            s_evaluationLatencyMs.Record(elapsedMs);
+        }
+    }
 }
 
 /// <summary>Lock-free operational counters on isolated cache lines.</summary>

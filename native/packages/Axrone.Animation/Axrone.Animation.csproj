@@ -11,6 +11,7 @@
     <IsTrimmable>true</IsTrimmable>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <!-- Required by [SkipLocalsInit] on the hot sampling paths. -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
@@ -29,6 +30,7 @@
   <ItemGroup>
     <ProjectReference Include="../Axrone.Simd/Axrone.Simd.csproj" />
     <ProjectReference Include="../Axrone.Numeric/Axrone.Numeric.csproj" />
+    <ProjectReference Include="../Axrone.Numeric.Soa/Axrone.Numeric.Soa.csproj" />
     <ProjectReference Include="../Axrone.Utility/Axrone.Utility.csproj" />
   </ItemGroup>
 

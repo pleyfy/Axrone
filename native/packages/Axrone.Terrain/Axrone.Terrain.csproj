@@ -54,6 +54,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../Axrone.Geometry/Axrone.Geometry.csproj" />
+    <ProjectReference Include="../Axrone.Simd/Axrone.Simd.csproj" />
     <ProjectReference Include="../Axrone.Memory/Axrone.Memory.csproj" />
     <ProjectReference Include="../Axrone.Random/Axrone.Random.csproj" />
     <ProjectReference Include="../Axrone.Utility/Axrone.Utility.csproj" />

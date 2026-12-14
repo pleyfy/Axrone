@@ -11,21 +11,18 @@ public static class FastMath
     /// </summary>
     private const float DegenerateVectorLengthSq = AnimationConstants.SoaEpsilon * AnimationConstants.SoaEpsilon;
 
-    /// <summary>Clamps to the unit interval.</summary>
+    /// <summary>Clamps to the unit interval; NaN maps to zero.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Clamp01(float value)
     {
-        if (value < 0.0f)
+        // Written so NaN fails the first test and becomes 0 instead of
+        // propagating into poses through Lerp/Slerp.
+        if (!(value > 0.0f))
         {
             return 0.0f;
         }
 
-        if (value > 1.0f)
-        {
-            return 1.0f;
-        }
-
-        return value;
+        return value > 1.0f ? 1.0f : value;
     }
 
     /// <summary>Zero-safe normalization; degenerate Quats become identity.</summary>
@@ -38,8 +35,7 @@ public static class FastMath
             return Quat.Identity;
         }
 
-        float invLen = 1.0f / MathF.Sqrt(lenSq);
-        return new Quat(q.X * invLen, q.Y * invLen, q.Z * invLen, q.W * invLen);
+        return Quat.Normalize(q);
     }
 
     /// <summary>
@@ -79,102 +75,11 @@ public static class FastMath
     }
 
     /// <summary>
-    /// Leading term of the fitted half-angle ratio h(v) = (2·asin(sqrt(v)))² / v on
-    /// v in [0, 0.5]; the whole polynomial is <see cref="HalfAngleOmegaSquared"/>.
-    /// </summary>
-    private const float HalfAngleH0 = 3.99999976f;
-    private const float HalfAngleH1 = 1.33337176f;
-    private const float HalfAngleH2 = 0.709566057f;
-    private const float HalfAngleH3 = 0.480552256f;
-    private const float HalfAngleH4 = 0.154234052f;
-    private const float HalfAngleH5 = 0.901543558f;
-    private const float HalfAngleH6 = -1.11067915f;
-    private const float HalfAngleH7 = 1.30524814f;
-
-    // Coefficients of sinc(z) = sin(sqrt(z))/sqrt(z) on z in [0, (pi/2)^2], fitted in the squared
-    // argument so the call site never forms the angle itself.
-    private const float SincS1 = -0.166666582f;
-    private const float SincS2 = 0.00833305065f;
-    private const float SincS3 = -0.000198090493f;
-    private const float SincS4 = 2.60517118e-06f;
-
-    /// <summary>
-    /// Omega squared from v = (1 - cos Omega) / 2. Fitting the ratio h(v) = Omega²/v instead of
-    /// acos itself keeps the small-angle end regular, where acos has a vertical tangent; worst
-    /// fitted relative error over [0, 0.5] is 6.0e-8 in float32, i.e. 3e-8 relative in Omega.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float HalfAngleOmegaSquared(float v)
-    {
-        float h = HalfAngleH7;
-        h = (h * v) + HalfAngleH6;
-        h = (h * v) + HalfAngleH5;
-        h = (h * v) + HalfAngleH4;
-        h = (h * v) + HalfAngleH3;
-        h = (h * v) + HalfAngleH2;
-        h = (h * v) + HalfAngleH1;
-        h = (h * v) + HalfAngleH0;
-        return v * h;
-    }
-
-    /// <summary>sinc(x) = sin(x)/x evaluated at x² = <paramref name="z"/>, with sinc(0) = 1.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float Sinc(float z)
-    {
-        float s = SincS4;
-        s = (s * z) + SincS3;
-        s = (s * z) + SincS2;
-        s = (s * z) + SincS1;
-        return (s * z) + 1.0f;
-    }
-
-    /// <summary>
-    /// Spherical interpolation with antipodal fix and linear fallback. For unit input pairs the
-    /// spherical branch is evaluated as (1 - t)·sinc((1 - t)Ω)/sinc(Ω) and t·sinc(tΩ)/sinc(Ω)
-    /// instead of sin((1 - t)Ω)/sin Ω: the shared sinc(Ω) factor cancels almost all of the angle
-    /// error, so no acos and no sin is needed, and nothing divides by a vanishing sin Ω. That last
-    /// guarantee is about unit pairs — with |dot| ≤ 1 the argument stays inside [0, (π/2)²], well
-    /// below the first sinc zero at π²; unnormalized authoring data has no defined result here any
-    /// more than it did under the acos form.
+    /// Spherical interpolation with antipodal fix and linear fallback. The
+    /// implementation and its error budget live in <see cref="Quat.SlerpFast"/>.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public static Quat Slerp(in Quat q1, in Quat q2, float t)
-    {
-        t = Math.Clamp(t, 0.0f, 1.0f);
-        float cosTheta = (q1.X * q2.X) + (q1.Y * q2.Y) + (q1.Z * q2.Z) + (q1.W * q2.W);
-        Quat target = q2;
-
-        if (cosTheta < 0.0f)
-        {
-            cosTheta = -cosTheta;
-            target = new Quat(-target.X, -target.Y, -target.Z, -target.W);
-        }
-
-        if (cosTheta > AnimationConstants.SlerpLinearThreshold)
-        {
-            return Normalize(new Quat(
-                q1.X + (t * (target.X - q1.X)),
-                q1.Y + (t * (target.Y - q1.Y)),
-                q1.Z + (t * (target.Z - q1.Z)),
-                q1.W + (t * (target.W - q1.W))));
-        }
-
-        // Every value that could exceed the acos domain (a non-unit input pair, whose dot product
-        // is above 1) is already above SlerpLinearThreshold and left through the linear branch, so
-        // the spherical branch below only ever sees cosTheta in [0, 0.9995].
-        float v = 0.5f * (1.0f - cosTheta);
-        float omegaSq = HalfAngleOmegaSquared(v);
-        float invSinc = 1.0f / Sinc(omegaSq);
-        float oneMinusT = 1.0f - t;
-        float w1 = oneMinusT * Sinc(omegaSq * oneMinusT * oneMinusT) * invSinc;
-        float w2 = t * Sinc(omegaSq * t * t) * invSinc;
-
-        return new Quat(
-            (w1 * q1.X) + (w2 * target.X),
-            (w1 * q1.Y) + (w2 * target.Y),
-            (w1 * q1.Z) + (w2 * target.Z),
-            (w1 * q1.W) + (w2 * target.W));
-    }
+    public static Quat Slerp(in Quat q1, in Quat q2, float t) => Quat.SlerpFast(q1, q2, t);
 
     /// <summary>Shortest-arc rotation from one direction to another.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -321,21 +226,11 @@ public static class FastMath
 
     /// <summary>Hamilton product.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public static Quat Multiply(in Quat a, in Quat b)
-    {
-        return new Quat(
-            (a.W * b.X) + (a.X * b.W) + (a.Y * b.Z) - (a.Z * b.Y),
-            (a.W * b.Y) - (a.X * b.Z) + (a.Y * b.W) + (a.Z * b.X),
-            (a.W * b.Z) + (a.X * b.Y) - (a.Y * b.X) + (a.Z * b.W),
-            (a.W * b.W) - (a.X * b.X) - (a.Y * b.Y) - (a.Z * b.Z));
-    }
+    public static Quat Multiply(in Quat a, in Quat b) => a * b;
 
     /// <summary>Conjugate (unit-Quat inverse).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public static Quat Invert(in Quat q)
-    {
-        return new Quat(-q.X, -q.Y, -q.Z, q.W);
-    }
+    public static Quat Invert(in Quat q) => q.Conjugate();
 
     /// <summary>
     /// Zero-safe general inverse: unit inputs match <see cref="Invert"/> bit-for-bit
@@ -351,8 +246,7 @@ public static class FastMath
             return Quat.Identity;
         }
 
-        float inv = 1.0f / lenSq;
-        return new Quat(-q.X * inv, -q.Y * inv, -q.Z * inv, q.W * inv);
+        return Quat.Inverse<ReturnIdentityPolicy>(q);
     }
 
     /// <summary>
@@ -413,68 +307,21 @@ public static class FastMath
     }
 
     /// <summary>
-    /// Vector lerp with tiered width selection through the SIMD runtime, so forced-scalar
-    /// test overrides apply here too.
+    /// Vector lerp through the shared SIMD driver, so forced-scalar test
+    /// overrides apply here too. Bit-identical to the previous inline
+    /// 256/128-bit ladder: both evaluate <c>from + (alpha * (to - from))</c>
+    /// as a separate multiply-add.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static void VectorizedLerp(ReadOnlySpan<float> from, ReadOnlySpan<float> to, float alpha, Span<float> destination)
-    {
-        nuint length = (nuint)destination.Length;
-        nuint i = 0;
+        => SimdFloat32.VectorLerp(from, to, alpha, destination);
 
-        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && length >= (nuint)Vector256<float>.Count)
-        {
-            Vector256<float> vAlpha = Vector256.Create(alpha);
-            nuint simdBias = length - (length % (nuint)Vector256<float>.Count);
-
-            ref float rFrom = ref MemoryMarshal.GetReference(from);
-            ref float rTo = ref MemoryMarshal.GetReference(to);
-            ref float rDst = ref MemoryMarshal.GetReference(destination);
-
-            for (; i < simdBias; i += (nuint)Vector256<float>.Count)
-            {
-                Vector256<float> v0 = Vector256.LoadUnsafe(ref rFrom, i);
-                Vector256<float> v1 = Vector256.LoadUnsafe(ref rTo, i);
-                Vector256<float> res = v0 + (vAlpha * (v1 - v0));
-                res.StoreUnsafe(ref rDst, i);
-            }
-        }
-        else if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && length >= (nuint)Vector128<float>.Count)
-        {
-            Vector128<float> vAlpha = Vector128.Create(alpha);
-            nuint simdBias = length - (length % (nuint)Vector128<float>.Count);
-
-            ref float rFrom = ref MemoryMarshal.GetReference(from);
-            ref float rTo = ref MemoryMarshal.GetReference(to);
-            ref float rDst = ref MemoryMarshal.GetReference(destination);
-
-            for (; i < simdBias; i += (nuint)Vector128<float>.Count)
-            {
-                Vector128<float> v0 = Vector128.LoadUnsafe(ref rFrom, i);
-                Vector128<float> v1 = Vector128.LoadUnsafe(ref rTo, i);
-                Vector128<float> res = v0 + (vAlpha * (v1 - v0));
-                res.StoreUnsafe(ref rDst, i);
-            }
-        }
-
-        for (; i < length; i++)
-        {
-            destination[(int)i] = from[(int)i] + (alpha * (to[(int)i] - from[(int)i]));
-        }
-    }
-
-    /// <summary>Row-major 4x4 product.</summary>
+    /// <summary>Row-major 4x4 product via the SIMD/FMA path in <see cref="Mat4"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void MultiplyMatrix4x4(ReadOnlySpan<float> a, ReadOnlySpan<float> b, Span<float> dest)
     {
-        for (int r = 0; r < 4; r++)
-        {
-            int r4 = r * 4;
-            float a0 = a[r4], a1 = a[r4 + 1], a2 = a[r4 + 2], a3 = a[r4 + 3];
-            dest[r4] = (a0 * b[0]) + (a1 * b[4]) + (a2 * b[8]) + (a3 * b[12]);
-            dest[r4 + 1] = (a0 * b[1]) + (a1 * b[5]) + (a2 * b[9]) + (a3 * b[13]);
-            dest[r4 + 2] = (a0 * b[2]) + (a1 * b[6]) + (a2 * b[10]) + (a3 * b[14]);
-            dest[r4 + 3] = (a0 * b[3]) + (a1 * b[7]) + (a2 * b[11]) + (a3 * b[15]);
-        }
+        Mat4 left = MemoryMarshal.Cast<float, Mat4>(a)[0];
+        Mat4 right = MemoryMarshal.Cast<float, Mat4>(b)[0];
+        MemoryMarshal.Cast<float, Mat4>(dest)[0] = Mat4.Multiply(left, right);
     }
 }

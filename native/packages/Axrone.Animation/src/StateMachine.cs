@@ -1,156 +1,5 @@
 namespace Axrone.Animation;
 
-/// <summary>Temporal curve applied to transition progress.</summary>
-public enum TransitionEasing
-{
-    /// <summary>Constant-rate blend.</summary>
-    Linear = 0,
-
-    /// <summary>Smooth acceleration and deceleration.</summary>
-    SmoothStep = 1,
-
-    /// <summary>Accelerating blend.</summary>
-    EaseIn = 2,
-
-    /// <summary>Decelerating blend.</summary>
-    EaseOut = 3,
-
-    /// <summary>Accelerate then decelerate.</summary>
-    EaseInOut = 4,
-}
-
-/// <summary>Conditional edge between states with duration and priority.</summary>
-public sealed class StateTransition
-{
-    private readonly ParameterCondition[] _conditions;
-
-    /// <summary>Destination state index.</summary>
-    public int TargetStateIndex { get; init; }
-
-    /// <summary>Blend duration (seconds when fixed, normalized otherwise).</summary>
-    public float Duration
-    {
-        get;
-        init
-        {
-            if (value < 0.0f || float.IsNaN(value))
-            {
-                AnimationThrowHelper.ThrowValidation(AnimationErrorCode.ValidationInvalidArgument, $"Transition duration {value} is negative or NaN.");
-            }
-
-            field = value;
-        }
-    }
-
-    /// <summary>Destination start offset in normalized time.</summary>
-    public float Offset
-    {
-        get;
-        init
-        {
-            if (float.IsNaN(value))
-            {
-                AnimationThrowHelper.ThrowValidation(AnimationErrorCode.ValidationInvalidArgument, "Transition offset is NaN.");
-            }
-
-            field = value;
-        }
-    }
-
-    /// <summary>Normalized exit time gate, when set.</summary>
-    public float? ExitTime { get; init; }
-
-    /// <summary>Whether Duration is seconds (true) or normalized (false).</summary>
-    public bool HasFixedDuration { get; init; }
-
-    /// <summary>Whether a newer transition may steal this one past halfway.</summary>
-    public bool CanInterrupt { get; init; }
-
-    /// <summary>Arbitration priority.</summary>
-    public int Priority { get; init; }
-
-    /// <summary>Deterministic tie-breaker.</summary>
-    public int TieBreakerIndex { get; init; }
-
-    /// <summary>Temporal curve applied to normalized progress.</summary>
-    public TransitionEasing Easing
-    {
-        get;
-        init
-        {
-            if ((uint)value > (uint)TransitionEasing.EaseInOut)
-            {
-                AnimationThrowHelper.ThrowValidation(AnimationErrorCode.ValidationInvalidArgument, $"Unknown transition easing '{value}'.");
-            }
-
-            field = value;
-        }
-    } = TransitionEasing.Linear;
-
-    /// <summary>Guard conditions.</summary>
-    public ReadOnlySpan<ParameterCondition> Conditions => _conditions;
-
-    /// <summary>Creates a transition.</summary>
-    public StateTransition(int targetStateIndex, float duration, params ReadOnlySpan<ParameterCondition> conditions)
-    {
-        TargetStateIndex = targetStateIndex;
-        Duration = duration;
-        _conditions = conditions.ToArray();
-    }
-
-    /// <summary>Resolves guard conditions against a store (bind time, idempotent).</summary>
-    internal void BindConditions(ParameterStore parameters)
-    {
-        ArgumentNullException.ThrowIfNull(parameters);
-        for (int i = 0; i < _conditions.Length; i++)
-        {
-            ParameterCondition condition = _conditions[i];
-            condition.ResolvedHandle = parameters.ResolveHandle(condition.ParameterName);
-            condition.IsResolved = true;
-            _conditions[i] = condition;
-        }
-    }
-}
-
-/// <summary>State: motion plus speed plus outgoing transitions.</summary>
-public sealed class AnimationState
-{
-    private readonly StateTransition[] _transitions;
-
-    /// <summary>State identity.</summary>
-    public StateId Id { get; }
-
-    /// <summary>Root motion.</summary>
-    public MotionNode RootMotion { get; }
-
-    /// <summary>Playback speed.</summary>
-    public float Speed
-    {
-        get;
-        init
-        {
-            if (float.IsNaN(value) || float.IsInfinity(value))
-            {
-                AnimationThrowHelper.ThrowValidation(AnimationErrorCode.ValidationInvalidArgument, $"State speed {value} is NaN or infinite.");
-            }
-
-            field = value;
-        }
-    } = 1.0f;
-
-    /// <summary>Outgoing transitions.</summary>
-    public ReadOnlySpan<StateTransition> Transitions => _transitions;
-
-    /// <summary>Creates a state.</summary>
-    public AnimationState(StateId id, MotionNode motion, params ReadOnlySpan<StateTransition> transitions)
-    {
-        ArgumentNullException.ThrowIfNull(motion);
-        Id = id;
-        RootMotion = motion;
-        _transitions = transitions.ToArray();
-    }
-}
-
 /// <summary>Live state machine: time advance, transition arbitration, evaluation.</summary>
 public sealed class StateMachineInstance
 {
@@ -174,6 +23,7 @@ public sealed class StateMachineInstance
 
     private readonly AnimationState[] _states;
     private readonly StateTransition[] _anyStateTransitions;
+    private readonly TransitionArbiter _arbiter;
     private ParameterStore? _boundParameters;
 
     private ActiveTransitionData _activeTransition;
@@ -246,6 +96,7 @@ public sealed class StateMachineInstance
 
         _states = states;
         _anyStateTransitions = anyStateTransitions;
+        _arbiter = new TransitionArbiter(states, anyStateTransitions);
         CurrentStateIndex = entryStateIndex;
     }
 
@@ -324,6 +175,16 @@ public sealed class StateMachineInstance
             AnimationThrowHelper.ThrowValidation(AnimationErrorCode.StateMachineInvalidTransition, "Cross-fade target out of range.");
         }
 
+        if (!float.IsFinite(duration) || duration < 0.0f)
+        {
+            AnimationThrowHelper.ThrowValidation(AnimationErrorCode.StateMachineInvalidTransition, $"Cross-fade duration {duration} is negative or non-finite.");
+        }
+
+        if (!float.IsFinite(offset))
+        {
+            AnimationThrowHelper.ThrowValidation(AnimationErrorCode.StateMachineInvalidTransition, "Cross-fade offset is non-finite.");
+        }
+
         if (targetStateIndex == CurrentStateIndex && !_activeTransition.IsActive)
         {
             return;
@@ -365,21 +226,7 @@ public sealed class StateMachineInstance
         }
     }
 
-    private void BindConditions(ParameterStore parameters)
-    {
-        for (int i = 0; i < _anyStateTransitions.Length; i++)
-        {
-            _anyStateTransitions[i].BindConditions(parameters);
-        }
-
-        for (int i = 0; i < _states.Length; i++)
-        {
-            foreach (StateTransition transition in _states[i].Transitions)
-            {
-                transition.BindConditions(parameters);
-            }
-        }
-    }
+    private void BindConditions(ParameterStore parameters) => _arbiter.Bind(parameters);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void EnsureBound(ParameterStore parameters)
@@ -398,6 +245,13 @@ public sealed class StateMachineInstance
         ArgumentNullException.ThrowIfNull(parameters);
         EnsureBound(parameters);
 
+        // A non-finite step would poison the normalized clock permanently;
+        // treat it as no time passing, matching the controller's policy.
+        if (!float.IsFinite(deltaTime))
+        {
+            deltaTime = 0.0f;
+        }
+
         AnimationState current = _states[CurrentStateIndex];
         float motionDuration = MotionDispatcher.GetDuration(current.RootMotion, parameters);
         float speedMagnitude = MathF.Max(MathF.Abs(current.Speed), AnimationConstants.SoaEpsilon);
@@ -415,11 +269,11 @@ public sealed class StateMachineInstance
 
         if (transitionWasActive)
         {
-            AdvanceTransition(deltaTime, parameters, current, stateDuration);
+            AdvanceTransition(deltaTime, parameters, stateDuration);
         }
         else
         {
-            StateTransition? next = CheckTransitions(current, parameters);
+            StateTransition? next = _arbiter.Select(CurrentStateIndex, parameters, StateNormalizedTime, PreviousNormalizedTime);
             if (next != null)
             {
                 _activeTransition = new ActiveTransitionData
@@ -435,7 +289,7 @@ public sealed class StateMachineInstance
                     CanInterrupt = next.CanInterrupt,
                     Easing = next.Easing,
                 };
-                ConsumeTransitionTriggers(next, parameters);
+                TransitionArbiter.ConsumeTriggers(next, parameters);
             }
         }
 
@@ -478,7 +332,7 @@ public sealed class StateMachineInstance
         Update(deltaTime, parameters, ref adapter, layerWeight);
     }
 
-    private void AdvanceTransition(float deltaTime, ParameterStore parameters, AnimationState current, float stateDuration)
+    private void AdvanceTransition(float deltaTime, ParameterStore parameters, float stateDuration)
     {
         ActiveTransitionData active = _activeTransition;
         AnimationState target = _states[active.TargetStateIndex];
@@ -492,7 +346,7 @@ public sealed class StateMachineInstance
 
         if (active.CanInterrupt)
         {
-            StateTransition? interrupt = CheckTransitions(current, parameters);
+            StateTransition? interrupt = _arbiter.Select(CurrentStateIndex, parameters, StateNormalizedTime, PreviousNormalizedTime);
             if (interrupt != null && interrupt.TargetStateIndex != active.TargetStateIndex)
             {
                 if (active.Progress >= AnimationConstants.TransitionInterruptThreshold)
@@ -509,7 +363,7 @@ public sealed class StateMachineInstance
                 active.CanInterrupt = interrupt.CanInterrupt;
                 active.Easing = interrupt.Easing;
                 _activeTransition = active;
-                ConsumeTransitionTriggers(interrupt, parameters);
+                TransitionArbiter.ConsumeTriggers(interrupt, parameters);
                 return;
             }
         }
@@ -525,81 +379,6 @@ public sealed class StateMachineInstance
         _activeTransition = active;
     }
 
-    private static void ConsumeTransitionTriggers(StateTransition transition, ParameterStore parameters)
-    {
-        foreach (ParameterCondition condition in transition.Conditions)
-        {
-            if (parameters.IsTrigger(condition.ParameterName))
-            {
-                parameters.ConsumeTrigger(condition.ParameterName);
-            }
-        }
-    }
-
-    private StateTransition? CheckTransitions(AnimationState current, ParameterStore parameters)
-    {
-        StateTransition? best = null;
-
-        for (int i = 0; i < _anyStateTransitions.Length; i++)
-        {
-            StateTransition candidate = _anyStateTransitions[i];
-            if (EvaluateTransition(candidate, parameters, StateNormalizedTime, PreviousNormalizedTime)
-                && (best == null || CompareTransitions(candidate, best) > 0))
-            {
-                best = candidate;
-            }
-        }
-
-        foreach (StateTransition candidate in current.Transitions)
-        {
-            if (EvaluateTransition(candidate, parameters, StateNormalizedTime, PreviousNormalizedTime)
-                && (best == null || CompareTransitions(candidate, best) > 0))
-            {
-                best = candidate;
-            }
-        }
-
-        return best;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int CompareTransitions(StateTransition a, StateTransition b)
-    {
-        int priority = a.Priority.CompareTo(b.Priority);
-        if (priority != 0)
-        {
-            return priority;
-        }
-
-        return b.TieBreakerIndex.CompareTo(a.TieBreakerIndex);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool EvaluateTransition(StateTransition transition, ParameterStore parameters, float curNormTime, float prevNormTime)
-    {
-        if (transition.ExitTime.HasValue)
-        {
-            float exit = transition.ExitTime.Value;
-            // Floor-normalized (not %): negative times still land in [0, 1).
-            float prev = prevNormTime - MathF.Floor(prevNormTime);
-            float cur = curNormTime - MathF.Floor(curNormTime);
-            bool crossed = (prev < exit && exit <= cur) || (prev > cur && (exit >= prev || exit <= cur));
-            if (!crossed)
-            {
-                return false;
-            }
-        }
-
-        foreach (ParameterCondition condition in transition.Conditions)
-        {
-            if (!parameters.EvaluateCondition(condition))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
 
     /// <summary>Evaluates the current (possibly transitioning) motion into a frame.</summary>
     public void Evaluate(AnimationFrame outFrame, FrameArena arena, Rig rig, ParameterStore parameters)
@@ -620,13 +399,18 @@ public sealed class StateMachineInstance
         AnimationFrame sourceFrame = arena.Alloc();
         AnimationFrame targetFrame = arena.Alloc();
 
-        MotionDispatcher.Evaluate(_states[active.SourceStateIndex].RootMotion, StateNormalizedTime, sourceFrame, arena, rig, parameters, 0);
-        MotionDispatcher.Evaluate(_states[active.TargetStateIndex].RootMotion, active.TargetNormalizedTime, targetFrame, arena, rig, parameters, 0);
+        try
+        {
+            MotionDispatcher.Evaluate(_states[active.SourceStateIndex].RootMotion, StateNormalizedTime, sourceFrame, arena, rig, parameters, 0);
+            MotionDispatcher.Evaluate(_states[active.TargetStateIndex].RootMotion, active.TargetNormalizedTime, targetFrame, arena, rig, parameters, 0);
 
-        BlendingKernels.BlendFrame(outFrame, sourceFrame, targetFrame, ApplyEasing(active.Easing, active.Progress));
-
-        arena.Free();
-        arena.Free();
+            BlendingKernels.BlendFrame(outFrame, sourceFrame, targetFrame, active.Easing.Evaluate(active.Progress));
+        }
+        finally
+        {
+            arena.Free();
+            arena.Free();
+        }
     }
 
     /// <summary>
@@ -648,7 +432,7 @@ public sealed class StateMachineInstance
         MotionDispatcher.ComputeRootDelta(_states[active.SourceStateIndex].RootMotion, PreviousNormalizedTime, StateNormalizedTime, rig, out Vec3 sourcePos, out Quat sourceRot);
         MotionDispatcher.ComputeRootDelta(_states[active.TargetStateIndex].RootMotion, active.TargetPreviousNormalizedTime, active.TargetNormalizedTime, rig, out Vec3 targetPos, out Quat targetRot);
 
-        float weight = ApplyEasing(active.Easing, active.Progress);
+        float weight = active.Easing.Evaluate(active.Progress);
         deltaPos = Vec3.Lerp(sourcePos, targetPos, weight);
         deltaRot = FastMath.Slerp(sourceRot, targetRot, weight);
     }
@@ -672,23 +456,8 @@ public sealed class StateMachineInstance
         MotionDispatcher.ComputeRootDelta(_states[active.SourceStateIndex].RootMotion, PreviousNormalizedTime, StateNormalizedTime, rig, parameters, out Vec3 sourcePos, out Quat sourceRot);
         MotionDispatcher.ComputeRootDelta(_states[active.TargetStateIndex].RootMotion, active.TargetPreviousNormalizedTime, active.TargetNormalizedTime, rig, parameters, out Vec3 targetPos, out Quat targetRot);
 
-        float weight = ApplyEasing(active.Easing, active.Progress);
+        float weight = active.Easing.Evaluate(active.Progress);
         deltaPos = Vec3.Lerp(sourcePos, targetPos, weight);
         deltaRot = FastMath.Slerp(sourceRot, targetRot, weight);
-    }
-
-    private static float ApplyEasing(TransitionEasing easing, float progress)
-    {
-        float t = FastMath.Clamp01(progress);
-        return easing switch
-        {
-            TransitionEasing.SmoothStep => t * t * (3.0f - (2.0f * t)),
-            TransitionEasing.EaseIn => t * t,
-            TransitionEasing.EaseOut => 1.0f - ((1.0f - t) * (1.0f - t)),
-            TransitionEasing.EaseInOut => t < 0.5f
-                ? 2.0f * t * t
-                : 1.0f - (MathF.Pow((-2.0f * t) + 2.0f, 2.0f) * 0.5f),
-            _ => t,
-        };
     }
 }
