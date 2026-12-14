@@ -1647,3 +1647,387 @@ DRACO_AOT_ALWAYS_INLINE void emit_channel_vertex(
     return StatusCode::Ok;
 }
 
+[[nodiscard]] inline GeometryHeader build_geometry_header(
+    const draco::PointCloud& pc,
+    const draco::Mesh* mesh_opt,
+    std::size_t encoded_size) noexcept {
+    GeometryHeader h{};
+    h.geometry_type = (mesh_opt != nullptr) ? GeometryType::TriangularMesh : GeometryType::PointCloud;
+    h.num_points = pc.num_points();
+    h.num_faces = (mesh_opt != nullptr) ? mesh_opt->num_faces() : 0u;
+    const int na = pc.num_attributes();
+    h.num_attributes = (na > 0) ? static_cast<std::uint32_t>(na) : 0u;
+    h.encoded_byte_size = static_cast<std::uint64_t>(encoded_size);
+
+    std::uint32_t flags = 0u;
+    if (mesh_opt != nullptr && h.num_points <= 65536u) {
+        flags |= kGeomFlagFitsU16Indices;
+    }
+    for (std::uint32_t i = 0u; i < h.num_attributes; ++i) {
+        const draco::PointAttribute* const att = pc.attribute(static_cast<int>(i));
+        if (att != nullptr) {
+            flags |= geom_flag_for_attr(from_draco_attr(att->attribute_type()));
+        }
+    }
+    if (const draco::GeometryMetadata* const gm = pc.GetMetadata(); gm != nullptr) {
+        flags |= kGeomFlagHasMetadata;
+        const int ne = gm->num_entries();
+        h.metadata_entry_count = (ne > 0) ? static_cast<std::uint32_t>(ne) : 0u;
+    }
+    h.flags = flags;
+    return h;
+}
+
+[[nodiscard]] inline AttributeDesc build_attribute_desc(
+    const draco::PointCloud& pc, std::uint32_t attr_idx) noexcept {
+    AttributeDesc d{};
+    const draco::PointAttribute* const att = pc.attribute(static_cast<int>(attr_idx));
+    if (att == nullptr) [[unlikely]] {
+        return d;
+    }
+    const DataType dt = from_draco_dt(att->data_type());
+    const auto comps = static_cast<std::uint32_t>(att->num_components());
+    const std::uint32_t elem_sz = comps * data_type_size(dt);
+    d.attribute_index = static_cast<std::int32_t>(attr_idx);
+    d.unique_id = att->unique_id();
+    d.attribute_type = from_draco_attr(att->attribute_type());
+    d.data_type = dt;
+    d.num_components = comps;
+    d.num_unique_values = static_cast<std::uint32_t>(att->size());
+    d.element_byte_size = elem_sz;
+    d.source_byte_stride =
+        (att->byte_stride() > 0) ? static_cast<std::uint32_t>(att->byte_stride()) : elem_sz;
+    if (const draco::AttributeTransformData* const td = att->GetAttributeTransformData(); td != nullptr) {
+        d.transform_type = from_draco_transform(td->transform_type());
+    }
+    d.normalized = att->normalized() ? 1u : 0u;
+    d.is_mapping_identity = att->is_mapping_identity() ? 1u : 0u;
+    d.has_metadata =
+        (pc.GetAttributeMetadataByAttributeId(static_cast<std::int32_t>(attr_idx)) != nullptr) ? 1u : 0u;
+    return d;
+}
+
+[[nodiscard]] inline StatusCode query_attribute_transform(
+    const draco::PointCloud& pc,
+    std::int32_t attr_idx,
+    AttributeTransformInfo& out_info) noexcept {
+    out_info = AttributeTransformInfo{};
+    if (attr_idx < 0 || attr_idx >= pc.num_attributes()) [[unlikely]] {
+        return StatusCode::AttributeNotFound;
+    }
+    const draco::PointAttribute* const att = pc.attribute(attr_idx);
+    if (att == nullptr) [[unlikely]] {
+        return StatusCode::AttributeNotFound;
+    }
+    const draco::AttributeTransformData* const td = att->GetAttributeTransformData();
+    if (td == nullptr) [[unlikely]] {
+        return StatusCode::TransformNotFound;
+    }
+    if (td->transform_type() == draco::ATTRIBUTE_QUANTIZATION_TRANSFORM) {
+        draco::AttributeQuantizationTransform qt;
+        if (!qt.InitFromAttribute(*att)) [[unlikely]] {
+            return StatusCode::TransformNotFound;
+        }
+        const auto dims = static_cast<std::uint32_t>(att->num_components());
+        if (dims > kMaxQuantizationDims) [[unlikely]] {
+            return StatusCode::InvalidArgument;
+        }
+        out_info.transform_type = TransformType::Quantization;
+        out_info.quantization_bits = qt.quantization_bits();
+        out_info.num_dimensions = dims;
+        out_info.range = qt.range();
+        for (std::uint32_t d = 0u; d < dims; ++d) {
+            out_info.min_values[d] = qt.min_value(static_cast<std::int32_t>(d));
+        }
+        return StatusCode::Ok;
+    }
+    if (td->transform_type() == draco::ATTRIBUTE_OCTAHEDRON_TRANSFORM) {
+        draco::AttributeOctahedronTransform ot;
+        if (!ot.InitFromAttribute(*att)) [[unlikely]] {
+            return StatusCode::TransformNotFound;
+        }
+        out_info.transform_type = TransformType::Octahedron;
+        out_info.quantization_bits = ot.quantization_bits();
+        out_info.num_dimensions = static_cast<std::uint32_t>(att->num_components());
+        out_info.range = 0.0f;
+        return StatusCode::Ok;
+    }
+    return StatusCode::TransformNotFound;
+}
+
+[[nodiscard]] inline const draco::Metadata* resolve_metadata_scope(
+    const draco::PointCloud& pc, std::int32_t attr_idx) noexcept {
+    if (attr_idx < 0) {
+        return pc.GetMetadata();
+    }
+    if (attr_idx >= pc.num_attributes()) [[unlikely]] {
+        return nullptr;
+    }
+    return pc.GetAttributeMetadataByAttributeId(attr_idx);
+}
+
+[[nodiscard]] DRACO_AOT_NOINLINE inline StatusCode query_metadata_int32(
+    const draco::PointCloud& pc,
+    std::int32_t attr_idx,
+    std::string_view key,
+    std::int32_t& out_val) noexcept {
+    const draco::Metadata* const md = resolve_metadata_scope(pc, attr_idx);
+    if (md == nullptr) [[unlikely]] {
+        return StatusCode::MetadataNotFound;
+    }
+    const std::string k(key);
+    return md->GetEntryInt(k, &out_val) ? StatusCode::Ok : StatusCode::MetadataNotFound;
+}
+
+[[nodiscard]] DRACO_AOT_NOINLINE inline StatusCode query_metadata_f64(
+    const draco::PointCloud& pc,
+    std::int32_t attr_idx,
+    std::string_view key,
+    double& out_val) noexcept {
+    const draco::Metadata* const md = resolve_metadata_scope(pc, attr_idx);
+    if (md == nullptr) [[unlikely]] {
+        return StatusCode::MetadataNotFound;
+    }
+    const std::string k(key);
+    return md->GetEntryDouble(k, &out_val) ? StatusCode::Ok : StatusCode::MetadataNotFound;
+}
+
+[[nodiscard]] DRACO_AOT_NOINLINE inline StatusCode query_metadata_string(
+    const draco::PointCloud& pc,
+    std::int32_t attr_idx,
+    std::string_view key,
+    std::span<char> dst,
+    std::size_t& out_len) noexcept {
+    out_len = 0u;
+    const draco::Metadata* const md = resolve_metadata_scope(pc, attr_idx);
+    if (md == nullptr) [[unlikely]] {
+        return StatusCode::MetadataNotFound;
+    }
+    std::string val;
+    if (!md->GetEntryString(std::string(key), &val)) [[unlikely]] {
+        return StatusCode::MetadataNotFound;
+    }
+    out_len = val.size();
+    if (dst.size() < val.size()) [[unlikely]] {
+        return StatusCode::BufferTooSmall;
+    }
+    if (!val.empty()) {
+        if (dst.data() == nullptr) [[unlikely]] {
+            return StatusCode::NullPointer;
+        }
+        std::memcpy(dst.data(), val.data(), val.size());
+    }
+    return StatusCode::Ok;
+}
+
+[[nodiscard]] DRACO_AOT_NOINLINE inline StatusCode query_metadata_i32_array(
+    const draco::PointCloud& pc,
+    std::int32_t attr_idx,
+    std::string_view key,
+    std::span<std::int32_t> dst,
+    std::size_t& out_count) noexcept {
+    out_count = 0u;
+    const draco::Metadata* const md = resolve_metadata_scope(pc, attr_idx);
+    if (md == nullptr) [[unlikely]] {
+        return StatusCode::MetadataNotFound;
+    }
+    std::vector<std::int32_t> vals;
+    if (!md->GetEntryIntArray(std::string(key), &vals)) [[unlikely]] {
+        return StatusCode::MetadataNotFound;
+    }
+    out_count = vals.size();
+    if (dst.size() < vals.size()) [[unlikely]] {
+        return StatusCode::BufferTooSmall;
+    }
+    if (!vals.empty()) {
+        if (dst.data() == nullptr) [[unlikely]] {
+            return StatusCode::NullPointer;
+        }
+        std::memcpy(dst.data(), vals.data(), vals.size() * sizeof(std::int32_t));
+    }
+    return StatusCode::Ok;
+}
+
+[[nodiscard]] DRACO_AOT_NOINLINE inline StatusCode query_metadata_f64_array(
+    const draco::PointCloud& pc,
+    std::int32_t attr_idx,
+    std::string_view key,
+    std::span<double> dst,
+    std::size_t& out_count) noexcept {
+    out_count = 0u;
+    const draco::Metadata* const md = resolve_metadata_scope(pc, attr_idx);
+    if (md == nullptr) [[unlikely]] {
+        return StatusCode::MetadataNotFound;
+    }
+    std::vector<double> vals;
+    if (!md->GetEntryDoubleArray(std::string(key), &vals)) [[unlikely]] {
+        return StatusCode::MetadataNotFound;
+    }
+    out_count = vals.size();
+    if (dst.size() < vals.size()) [[unlikely]] {
+        return StatusCode::BufferTooSmall;
+    }
+    if (!vals.empty()) {
+        if (dst.data() == nullptr) [[unlikely]] {
+            return StatusCode::NullPointer;
+        }
+        std::memcpy(dst.data(), vals.data(), vals.size() * sizeof(double));
+    }
+    return StatusCode::Ok;
+}
+
+[[nodiscard]] DRACO_AOT_NOINLINE inline StatusCode validate_decode_options(
+    const DecodeOptions& opts) noexcept {
+    if (opts.struct_size != static_cast<std::uint32_t>(sizeof(DecodeOptions)) ||
+        opts.reserved != 0u) [[unlikely]] {
+        return StatusCode::InvalidArgument;
+    }
+    const std::uint32_t allowed = kDecodeFlagPointCloudOnly | kDecodeFlagSkipAllTransforms;
+    if ((opts.flags & ~allowed) != 0u) [[unlikely]] {
+        return StatusCode::InvalidArgument;
+    }
+    return StatusCode::Ok;
+}
+
+[[nodiscard]] DRACO_AOT_NOINLINE inline StatusCode validate_encode_inputs(
+    GeometryType geom_type,
+    std::uint32_t num_points,
+    std::span<const AttributeInput> inputs,
+    const IndexBufferInput* indices_opt,
+    const EncodeOptions& opts) noexcept {
+    if (opts.struct_size != static_cast<std::uint32_t>(sizeof(EncodeOptions)) ||
+        opts.reserved != 0u) [[unlikely]] {
+        return StatusCode::InvalidArgument;
+    }
+    if (!is_valid_geometry_type(geom_type)) [[unlikely]] {
+        return StatusCode::UnsupportedGeometryType;
+    }
+    if (inputs.empty() || inputs.size() > kMaxAttributes) [[unlikely]] {
+        return StatusCode::InvalidArgument;
+    }
+    if (static_cast<std::uint32_t>(opts.encoding_method) >
+        static_cast<std::uint32_t>(EncodingMethod::PointCloudKdTree)) [[unlikely]] {
+        return StatusCode::InvalidArgument;
+    }
+    if (opts.encode_speed < 0 || opts.encode_speed > 10 ||
+        opts.decode_speed < 0 || opts.decode_speed > 10) [[unlikely]] {
+        return StatusCode::InvalidArgument;
+    }
+    const auto ok_q = [](std::int32_t q) noexcept { return q >= 0 && q <= 30; };
+    if (!ok_q(opts.position_quantization_bits) ||
+        !ok_q(opts.normal_quantization_bits) ||
+        !ok_q(opts.tex_coord_quantization_bits) ||
+        !ok_q(opts.color_quantization_bits) ||
+        !ok_q(opts.generic_quantization_bits)) [[unlikely]] {
+        return StatusCode::InvalidArgument;
+    }
+    const std::uint32_t allowed_flags =
+        kEncodeFlagValidateIndices | kEncodeFlagDeduplicateAttributes |
+        kEncodeFlagDeduplicatePointIds | kEncodeFlagTrackProperties | kEncodeFlagForcePointCloud;
+    if ((opts.flags & ~allowed_flags) != 0u) [[unlikely]] {
+        return StatusCode::InvalidArgument;
+    }
+    if (opts.metadata_entry_count > 0u && opts.metadata_entries == nullptr) [[unlikely]] {
+        return StatusCode::NullPointer;
+    }
+
+    for (const AttributeInput& att : inputs) {
+        if (!is_valid_attribute_type(att.attribute_type)) [[unlikely]] {
+            return StatusCode::InvalidArgument;
+        }
+        const std::uint32_t comp_sz = data_type_size(att.data_type);
+        if (comp_sz == 0u) [[unlikely]] {
+            return StatusCode::UnsupportedDataType;
+        }
+        if (att.num_components == 0u || att.num_components > 16u ||
+            att.reserved0 != 0u || att.reserved1 != 0u) [[unlikely]] {
+            return StatusCode::InvalidArgument;
+        }
+        if (att.config_opt != nullptr) {
+            const AttributeEncodeConfig& cfg = *att.config_opt;
+            if (cfg.quantization_bits < -1 || cfg.quantization_bits > 30) [[unlikely]] {
+                return StatusCode::InvalidArgument;
+            }
+            if ((cfg.flags & ~kAttrEncodeFlagExplicitQuantization) != 0u) [[unlikely]] {
+                return StatusCode::InvalidArgument;
+            }
+            if ((cfg.flags & kAttrEncodeFlagExplicitQuantization) != 0u &&
+                (att.num_components > kMaxQuantizationDims || !(cfg.range > 0.0f))) [[unlikely]] {
+                return StatusCode::InvalidArgument;
+            }
+        }
+        std::size_t elem_sz = 0u;
+        if (!checked_mul(static_cast<std::size_t>(att.num_components),
+                         static_cast<std::size_t>(comp_sz),
+                         elem_sz)) [[unlikely]] {
+            return StatusCode::SizeOverflow;
+        }
+        const std::size_t stride =
+            (att.byte_stride == 0u) ? elem_sz : static_cast<std::size_t>(att.byte_stride);
+        if (stride < elem_sz) [[unlikely]] {
+            return StatusCode::StrideMisaligned;
+        }
+        if (num_points > 0u) {
+            if (att.data == nullptr) [[unlikely]] {
+                return StatusCode::NullPointer;
+            }
+            std::size_t prefix = 0u;
+            std::size_t req = 0u;
+            if (!checked_mul(static_cast<std::size_t>(num_points - 1u), stride, prefix) ||
+                !checked_add(prefix, elem_sz, req)) [[unlikely]] {
+                return StatusCode::SizeOverflow;
+            }
+            if (att.byte_length < req) [[unlikely]] {
+                return StatusCode::BufferTooSmall;
+            }
+        }
+    }
+
+    const bool eff_mesh =
+        (geom_type == GeometryType::TriangularMesh) &&
+        ((opts.flags & kEncodeFlagForcePointCloud) == 0u);
+    if (eff_mesh) {
+        if (indices_opt == nullptr) [[unlikely]] {
+            return StatusCode::NullPointer;
+        }
+        if ((indices_opt->index_count % 3u) != 0u) [[unlikely]] {
+            return StatusCode::InvalidArgument;
+        }
+        if (indices_opt->index_stride != 2u && indices_opt->index_stride != 4u) [[unlikely]] {
+            return StatusCode::StrideMisaligned;
+        }
+        if (indices_opt->index_count > 0u) {
+            if (indices_opt->data == nullptr) [[unlikely]] {
+                return StatusCode::NullPointer;
+            }
+            std::size_t req_bytes = 0u;
+            if (!checked_mul(static_cast<std::size_t>(indices_opt->index_count),
+                             static_cast<std::size_t>(indices_opt->index_stride),
+                             req_bytes)) [[unlikely]] {
+                return StatusCode::SizeOverflow;
+            }
+            if (indices_opt->byte_length < req_bytes) [[unlikely]] {
+                return StatusCode::BufferTooSmall;
+            }
+            if ((opts.flags & kEncodeFlagValidateIndices) != 0u) {
+                for (std::uint32_t i = 0u; i < indices_opt->index_count; ++i) {
+                    const std::size_t off =
+                        static_cast<std::size_t>(i) * static_cast<std::size_t>(indices_opt->index_stride);
+                    std::uint32_t v = 0u;
+                    if (indices_opt->index_stride == 2u) {
+                        std::uint16_t v16 = 0u;
+                        std::memcpy(&v16, indices_opt->data + off, 2u);
+                        v = static_cast<std::uint32_t>(v16);
+                    } else {
+                        std::memcpy(&v, indices_opt->data + off, 4u);
+                    }
+                    if (v >= num_points) [[unlikely]] {
+                        return StatusCode::FaceIndexOutOfBounds;
+                    }
+                }
+            }
+        }
+    }
+    return StatusCode::Ok;
+}
+
