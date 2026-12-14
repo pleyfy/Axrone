@@ -2,7 +2,7 @@ namespace Axrone.AssetGltf.Codecs.Tests;
 
 /// <summary>
 /// Coverage for <see cref="NativeDracoMeshPolicy"/>.
-/// These tests need the RID-specific <c>axrone_draco</c> native library built
+/// These tests need the RID-specific <c>draco_aot</c> native library built
 /// by the <c>draco-native</c> CI job; without it they return early so local
 /// machines without a C++ toolchain stay green.
 /// </summary>
@@ -28,7 +28,7 @@ public sealed class NativeDracoTests
         if (Environment.GetEnvironmentVariable(RequireNativeVariable) == "1")
         {
             throw new InvalidOperationException(
-                $"{RequireNativeVariable}=1 but the axrone_draco native library was not found. " +
+                $"{RequireNativeVariable}=1 but the draco_aot native library was not found. " +
                 "Build native/extern/draco-bridge and stage it under runtimes/<rid>/native.");
         }
 
@@ -220,6 +220,20 @@ public sealed class NativeDracoTests
             .AsTask();
 
         await act.Should().ThrowAsync<GltfAccessorError>();
+    }
+
+    [Fact]
+    public void NativeDraco_MissingLibraryReportsNativeUnavailable()
+    {
+        if (NativeDracoMeshPolicy.IsNativeLibraryAvailable)
+        {
+            return;
+        }
+
+        NativeDracoMeshPolicy.TryDecodeMesh(
+                [1, 2, 3, 4], GltfDracoDecodeLimits.Unlimited, out GltfDracoDecodedMesh? mesh, out _)
+            .Should().Be(GltfDracoDecodeStatus.NativeUnavailable);
+        mesh.Should().BeNull();
     }
 
     [Fact]
