@@ -3469,3 +3469,55 @@ private:
 
 extern "C" {
 
+using FnGetAbiInfo = std::int32_t (*)(AbiInfo*) noexcept;
+using FnStatusMessage = std::int32_t (*)(std::int32_t, const char**, std::size_t*) noexcept;
+using FnSniff = std::int32_t (*)(const std::uint8_t*, std::size_t, GeometryType*) noexcept;
+using FnDecoderCreate = std::int32_t (*)(DecoderHandle**) noexcept;
+using FnDecoderDestroy = std::int32_t (*)(DecoderHandle*) noexcept;
+using FnDecoderReset = std::int32_t (*)(DecoderHandle*) noexcept;
+using FnDecoderDecode = std::int32_t (*)(
+    DecoderHandle*, const std::uint8_t*, std::size_t, const DecodeOptions*, GeometryHeader*) noexcept;
+using FnDecoderDecodeDirect = std::int32_t (*)(
+    DecoderHandle*, const std::uint8_t*, std::size_t, const DecodeOptions*, const DirectExtractPlan*, GeometryHeader*) noexcept;
+using FnDecoderGetAttributes = std::int32_t (*)(
+    DecoderHandle*, AttributeDesc*, std::uint32_t, std::uint32_t*) noexcept;
+using FnDecoderFindAttribute = std::int32_t (*)(
+    DecoderHandle*, AttributeType, std::uint32_t, std::int32_t*) noexcept;
+using FnDecoderFindAttributeByUid = std::int32_t (*)(
+    DecoderHandle*, std::uint32_t, std::int32_t*) noexcept;
+using FnDecoderGetTransform = std::int32_t (*)(
+    DecoderHandle*, std::int32_t, AttributeTransformInfo*) noexcept;
+using FnDecoderExtractPlan = std::int32_t (*)(
+    DecoderHandle*, const DirectExtractPlan*) noexcept;
+using FnDecoderMetadataI32 = std::int32_t (*)(
+    DecoderHandle*, std::int32_t, const char*, std::size_t, std::int32_t*) noexcept;
+using FnDecoderMetadataF64 = std::int32_t (*)(
+    DecoderHandle*, std::int32_t, const char*, std::size_t, double*) noexcept;
+using FnDecoderMetadataStr = std::int32_t (*)(
+    DecoderHandle*, std::int32_t, const char*, std::size_t, char*, std::size_t, std::size_t*) noexcept;
+using FnDecoderMetadataI32Arr = std::int32_t (*)(
+    DecoderHandle*, std::int32_t, const char*, std::size_t, std::int32_t*, std::size_t, std::size_t*) noexcept;
+using FnDecoderMetadataF64Arr = std::int32_t (*)(
+    DecoderHandle*, std::int32_t, const char*, std::size_t, double*, std::size_t, std::size_t*) noexcept;
+using FnEncoderCreate = std::int32_t (*)(EncoderHandle**) noexcept;
+using FnEncoderDestroy = std::int32_t (*)(EncoderHandle*) noexcept;
+using FnEncoderEncode = std::int32_t (*)(
+    EncoderHandle*, GeometryType, std::uint32_t, const AttributeInput*, std::uint32_t,
+    const IndexBufferInput*, const EncodeOptions*, ByteSpanView*, EncodeStats*) noexcept;
+using FnEncoderEncodeInto = std::int32_t (*)(
+    EncoderHandle*, GeometryType, std::uint32_t, const AttributeInput*, std::uint32_t,
+    const IndexBufferInput*, const EncodeOptions*, std::uint8_t*, std::size_t, EncodeStats*) noexcept;
+using FnStoreCreate = std::int32_t (*)(StoreHandle**) noexcept;
+using FnStoreDestroy = std::int32_t (*)(StoreHandle*) noexcept;
+using FnStoreDecode = std::int32_t (*)(
+    StoreHandle*, const std::uint8_t*, std::size_t, const DecodeOptions*, std::uint64_t*, GeometryHeader*) noexcept;
+using FnStoreGetAttributes = std::int32_t (*)(
+    StoreHandle*, std::uint64_t, AttributeDesc*, std::uint32_t, std::uint32_t*) noexcept;
+using FnStoreGetTransform = std::int32_t (*)(
+    StoreHandle*, std::uint64_t, std::int32_t, AttributeTransformInfo*) noexcept;
+using FnStoreExtractPlan = std::int32_t (*)(
+    StoreHandle*, std::uint64_t, const DirectExtractPlan*) noexcept;
+using FnStoreReleaseGeometry = std::int32_t (*)(StoreHandle*, std::uint64_t) noexcept;
+
+}
+
