@@ -23,6 +23,10 @@
     <PackageReference Include="BasisUniversal.Native" />
   </ItemGroup>
 
+  <ItemGroup Label="PublicApi">
+    <InternalsVisibleTo Include="Axrone.AssetGltf.Codecs.Tests" />
+  </ItemGroup>
+
   <ItemGroup>
     <Compile Remove="tests/**" />
   </ItemGroup>
