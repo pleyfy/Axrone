@@ -36,7 +36,10 @@ public sealed class ColorOpsTests
     public void Named_Colors_Resolve()
     {
         ColorOps.TryGetNamedColor("  Light Gray ", out Rgba32 gray).Should().BeTrue();
-        gray.Should().Be(new Rgba32(191, 191, 191, 255));
+        gray.Should().Be(Colors.LightGray);
+        ColorOps.GetNamedColor("green").Should().Be(Colors.Green);
+        ColorOps.GetNamedColor("darkgray").Should().Be(Colors.DarkGray);
+        ColorOps.GetNamedColor("orange").Should().Be(Colors.Orange);
         ColorOps.TryGetNamedColor("blurple", out _).Should().BeFalse();
         ColorOps.GetNamedColor("red").Should().Be(new Rgba32(255, 0, 0, 255));
         Action unknown = () => ColorOps.GetNamedColor("blurple");

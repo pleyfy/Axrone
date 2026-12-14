@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Axrone.Numeric.Benchmarks</RootNamespace>
+    <AssemblyName>Axrone.Numeric.Benchmarks</AssemblyName>
+    <Description>Microbenchmarks for Axrone.Numeric core kernels.</Description>
+    <IsPackable>false</IsPackable>
+    <!-- BenchmarkDotNet emits IL that reflects over these types; trimming would break the harness. -->
+    <IsTrimmable>false</IsTrimmable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <PropertyGroup Label="SuppressedRules">
+    <NoWarn>$(NoWarn);CA1052</NoWarn>
+    <NoWarn>$(NoWarn);CA5394</NoWarn>
+    <NoWarn>$(NoWarn);CA1515</NoWarn>
+    <NoWarn>$(NoWarn);CA1707</NoWarn>
+    <NoWarn>$(NoWarn);CA1001;CA1063</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Axrone.Numeric.csproj" />
+  </ItemGroup>
+
+</Project>

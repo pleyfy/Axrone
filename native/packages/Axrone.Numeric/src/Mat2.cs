@@ -36,6 +36,12 @@ public interface IMatrixStorage2x2<TSelf>
     bool TryCopyTo(Span<float> destination);
 }
 
+/// <remarks>
+/// Fields are intentionally public and mutable (interop ergonomics, matching
+/// <c>System.Numerics.Matrix4x4</c>). Do not mutate an instance while it is
+/// used as a hash-based collection key: <see cref="GetHashCode"/> reflects
+/// the current field values.
+/// </remarks>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct Mat2 :
     IEquatable<Mat2>,
@@ -269,12 +275,17 @@ public struct Mat2 :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public readonly float Determinant() => (M11 * M22) - (M12 * M21);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public readonly bool Invert(out Mat2 result)
     {
         float det = (M11 * M22) - (M12 * M21);
 
-        if (MathF.Abs(det) <= 1e-30f)
+        // Scale-invariant singularity guard (Hadamard bound in double):
+        // |det| must exceed ~1e-6 of the product of the row lengths.
+        double detD = det;
+        double row0Sq = ((double)M11 * M11) + ((double)M12 * M12);
+        double row1Sq = ((double)M21 * M21) + ((double)M22 * M22);
+        if (!float.IsFinite(det) || (detD * detD) <= (1e-12 * row0Sq * row1Sq))
         {
             result = default;
             return false;

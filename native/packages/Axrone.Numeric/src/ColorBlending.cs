@@ -39,16 +39,16 @@ public enum ColorBlendMode : byte
     /// <summary>Exclusion.</summary>
     Exclusion = 11,
 
-    /// <summary>Hue (identity fallback).</summary>
+    /// <summary>Hue (W3C non-separable): overlay hue with base saturation and luminosity.</summary>
     Hue = 12,
 
-    /// <summary>Saturation (identity fallback).</summary>
+    /// <summary>Saturation (W3C non-separable): base hue with overlay saturation.</summary>
     Saturation = 13,
 
-    /// <summary>Color (identity fallback).</summary>
+    /// <summary>Color (W3C non-separable): overlay hue/saturation with base luminosity.</summary>
     Color = 14,
 
-    /// <summary>Luminosity (identity fallback).</summary>
+    /// <summary>Luminosity (W3C non-separable): base hue/saturation with overlay luminosity.</summary>
     Luminosity = 15,
 }
 
@@ -172,6 +172,12 @@ public static class ColorBlending
     /// <summary>Blends two colors with a mode.</summary>
     public static Rgba128Float Blend(Rgba128Float @base, Rgba128Float overlay, ColorBlendMode mode)
     {
+        if (mode is ColorBlendMode.Hue or ColorBlendMode.Saturation or ColorBlendMode.Color or ColorBlendMode.Luminosity)
+        {
+            (float r, float g, float b) = BlendNonSeparable(@base, overlay, mode);
+            return new Rgba128Float(r, g, b, overlay.A);
+        }
+
         float BlendChannel(float a, float b) => mode switch
         {
             ColorBlendMode.Normal => b,
@@ -188,7 +194,6 @@ public static class ColorBlending
             ColorBlendMode.Lighten => MathF.Max(a, b),
             ColorBlendMode.Difference => MathF.Abs(a - b),
             ColorBlendMode.Exclusion => a + b - 2f * a * b,
-            ColorBlendMode.Hue or ColorBlendMode.Saturation or ColorBlendMode.Color or ColorBlendMode.Luminosity => b,
             _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "Unsupported blend mode."),
         };
 
@@ -197,6 +202,79 @@ public static class ColorBlending
             Math.Clamp(BlendChannel(@base.G, overlay.G), 0f, 1f),
             Math.Clamp(BlendChannel(@base.B, overlay.B), 0f, 1f),
             overlay.A);
+    }
+
+    private static (float R, float G, float B) BlendNonSeparable(Rgba128Float @base, Rgba128Float overlay, ColorBlendMode mode)
+    {
+        (float br, float bg, float bb) = (@base.R, @base.G, @base.B);
+        (float orr, float og, float ob) = (overlay.R, overlay.G, overlay.B);
+
+        return mode switch
+        {
+            ColorBlendMode.Hue => SetLuminosity(SetSaturation(orr, og, ob, Saturation(br, bg, bb)), Luminosity(br, bg, bb)),
+            ColorBlendMode.Saturation => SetLuminosity(SetSaturation(br, bg, bb, Saturation(orr, og, ob)), Luminosity(br, bg, bb)),
+            ColorBlendMode.Color => SetLuminosity((orr, og, ob), Luminosity(br, bg, bb)),
+            ColorBlendMode.Luminosity => SetLuminosity((br, bg, bb), Luminosity(orr, og, ob)),
+            _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "Unsupported blend mode."),
+        };
+    }
+
+    private static float Luminosity(float r, float g, float b) => (0.3f * r) + (0.59f * g) + (0.11f * b);
+
+    private static float Saturation(float r, float g, float b) =>
+        MathF.Max(r, MathF.Max(g, b)) - MathF.Min(r, MathF.Min(g, b));
+
+    private static (float R, float G, float B) SetSaturation(float r, float g, float b, float saturation)
+    {
+        float min = MathF.Min(r, MathF.Min(g, b));
+        float max = MathF.Max(r, MathF.Max(g, b));
+        float range = max - min;
+        if (range <= 0f)
+        {
+            return (min, min, min);
+        }
+
+        float scale = saturation / range;
+        return ((r - min) * scale, (g - min) * scale, (b - min) * scale);
+    }
+
+    private static (float R, float G, float B) SetLuminosity((float R, float G, float B) color, float luminosity)
+    {
+        float delta = luminosity - Luminosity(color.R, color.G, color.B);
+        float r = color.R + delta;
+        float g = color.G + delta;
+        float b = color.B + delta;
+        float min = MathF.Min(r, MathF.Min(g, b));
+        float max = MathF.Max(r, MathF.Max(g, b));
+        if (min < 0f || max > 1f)
+        {
+            (r, g, b) = ClipColor(r, g, b, luminosity);
+        }
+
+        return (Math.Clamp(r, 0f, 1f), Math.Clamp(g, 0f, 1f), Math.Clamp(b, 0f, 1f));
+    }
+
+    private static (float R, float G, float B) ClipColor(float r, float g, float b, float luminosity)
+    {
+        float min = MathF.Min(r, MathF.Min(g, b));
+        float max = MathF.Max(r, MathF.Max(g, b));
+        if (min < 0f && luminosity > min)
+        {
+            float scale = luminosity / (luminosity - min);
+            r = luminosity + ((r - luminosity) * scale);
+            g = luminosity + ((g - luminosity) * scale);
+            b = luminosity + ((b - luminosity) * scale);
+        }
+
+        if (max > 1f && max > luminosity)
+        {
+            float scale = (1f - luminosity) / (max - luminosity);
+            r = luminosity + ((r - luminosity) * scale);
+            g = luminosity + ((g - luminosity) * scale);
+            b = luminosity + ((b - luminosity) * scale);
+        }
+
+        return (r, g, b);
     }
 
     /// <summary>Monomorphized vectorized batch compositing.</summary>

@@ -202,6 +202,12 @@ public interface IMatrixStorage4x4<TSelf>
     bool TryCopyTo(Span<float> destination);
 }
 
+/// <remarks>
+/// Fields are intentionally public and mutable (interop ergonomics, matching
+/// <c>System.Numerics.Matrix4x4</c>). Do not mutate an instance while it is
+/// used as a hash-based collection key: <see cref="GetHashCode"/> reflects
+/// the current field values.
+/// </remarks>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct Mat4 :
     IEquatable<Mat4>,
@@ -798,7 +804,7 @@ public struct Mat4 :
         return (s0 * c5) - (s1 * c4) + (s2 * c3) + (s3 * c2) - (s4 * c1) + (s5 * c0);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public readonly bool Invert(out Mat4 result)
     {
         float s0 = (M11 * M22) - (M12 * M21);
@@ -817,7 +823,15 @@ public struct Mat4 :
 
         float det = (s0 * c5) - (s1 * c4) + (s2 * c3) + (s3 * c2) - (s4 * c1) + (s5 * c0);
 
-        if (MathF.Abs(det) <= 1e-30f)
+        // Scale-invariant singularity guard (Hadamard bound in double):
+        // a fixed absolute epsilon would reject tiny-but-valid matrices and
+        // accept huge near-singular ones.
+        double detD = det;
+        double row0Sq = ((double)M11 * M11) + ((double)M12 * M12) + ((double)M13 * M13) + ((double)M14 * M14);
+        double row1Sq = ((double)M21 * M21) + ((double)M22 * M22) + ((double)M23 * M23) + ((double)M24 * M24);
+        double row2Sq = ((double)M31 * M31) + ((double)M32 * M32) + ((double)M33 * M33) + ((double)M34 * M34);
+        double row3Sq = ((double)M41 * M41) + ((double)M42 * M42) + ((double)M43 * M43) + ((double)M44 * M44);
+        if (!float.IsFinite(det) || (detD * detD) <= (1e-12 * row0Sq * row1Sq * row2Sq * row3Sq))
         {
             result = default;
             return false;
