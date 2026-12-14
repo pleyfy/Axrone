@@ -223,6 +223,20 @@ public sealed class NativeDracoTests
     }
 
     [Fact]
+    public void NativeDraco_MissingLibraryReportsNativeUnavailable()
+    {
+        if (NativeDracoMeshPolicy.IsNativeLibraryAvailable)
+        {
+            return;
+        }
+
+        NativeDracoMeshPolicy.TryDecodeMesh(
+                [1, 2, 3, 4], GltfDracoDecodeLimits.Unlimited, out GltfDracoDecodedMesh? mesh, out _)
+            .Should().Be(GltfDracoDecodeStatus.NativeUnavailable);
+        mesh.Should().BeNull();
+    }
+
+    [Fact]
     public void NativeDraco_RejectsInvalidData()
     {
         if (!NativeDracoAvailable())
