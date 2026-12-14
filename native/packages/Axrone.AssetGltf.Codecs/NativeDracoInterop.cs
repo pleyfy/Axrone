@@ -18,20 +18,6 @@ internal static partial class NativeDracoInterop
     private static readonly bool s_isNativeLibraryAvailable =
         IsOperatingSystemSupported && FindNativeLibraryPath() is not null;
 
-    static NativeDracoInterop()
-    {
-        // NativeAOT has no deps.json, so the default probing never looks in
-        // runtimes/<rid>/native. Resolve the RID asset explicitly; returning
-        // zero falls back to the host's normal resolution.
-        NativeLibrary.SetDllImportResolver(
-            typeof(NativeDracoInterop).Assembly,
-            static (libraryName, _, _) =>
-                string.Equals(libraryName, LibraryName, StringComparison.Ordinal) &&
-                FindNativeLibraryPath() is { } path
-                    ? NativeLibrary.Load(path)
-                    : 0);
-    }
-
     /// <summary>Decodes one Draco bitstream into a heap-allocated native mesh.</summary>
     /// <returns>0 on success; 1 on bad arguments; 2 when the data is not a Draco mesh.</returns>
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
@@ -102,89 +88,14 @@ internal static partial class NativeDracoInterop
     /// RIDs, so the portable RID and the host's native search directories are
     /// probed as fallbacks.
     /// </remarks>
-    internal static string? FindNativeLibraryPath()
-    {
-        string fileName = OperatingSystem.IsWindows()
-            ? "axrone_draco.dll"
-            : OperatingSystem.IsMacOS()
-                ? "libaxrone_draco.dylib"
-                : "libaxrone_draco.so";
-
-        string baseDirectory = AppContext.BaseDirectory;
-        string rid = RuntimeInformation.RuntimeIdentifier;
-
-        string? path = Probe(Path.Combine(baseDirectory, "runtimes", rid, "native"), fileName);
-        if (path is not null)
-        {
-            return path;
-        }
-
-        string portableRid = GetPortableRuntimeIdentifier();
-        if (!string.Equals(portableRid, rid, StringComparison.Ordinal))
-        {
-            path = Probe(Path.Combine(baseDirectory, "runtimes", portableRid, "native"), fileName);
-            if (path is not null)
-            {
-                return path;
-            }
-        }
-
-        if (AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES") is string searchDirectories)
-        {
-            foreach (string directory in searchDirectories.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-            {
-                path = Probe(directory, fileName);
-                if (path is not null)
-                {
-                    return path;
-                }
-            }
-        }
-
-        return Probe(baseDirectory, fileName);
-
-        static string? Probe(string directory, string fileName)
-        {
-            string candidate = Path.Combine(directory, fileName);
-            return File.Exists(candidate) ? candidate : null;
-        }
-    }
+    internal static string? FindNativeLibraryPath() =>
+        NativeLibraryProbe.FindLibraryPathFor(LibraryName);
 
     /// <summary>Portable RID for the current OS and process architecture.</summary>
-    internal static string GetPortableRuntimeIdentifier()
-    {
-        string architecture = RuntimeInformation.ProcessArchitecture switch
-        {
-            Architecture.X64 => "x64",
-            Architecture.X86 => "x86",
-            Architecture.Arm64 => "arm64",
-            Architecture.Arm => "arm",
-            _ => "x64",
-        };
+    internal static string GetPortableRuntimeIdentifier() =>
+        NativeLibraryProbe.GetPortableRuntimeIdentifier();
 
-        if (OperatingSystem.IsWindows())
-        {
-            return "win-" + architecture;
-        }
-
-        if (OperatingSystem.IsAndroid())
-        {
-            return "android-" + architecture;
-        }
-
-        if (OperatingSystem.IsMacOS())
-        {
-            return "osx-" + architecture;
-        }
-
-        return "linux-" + architecture;
-    }
-
-    internal static bool IsOperatingSystemSupported =>
-        OperatingSystem.IsWindows() ||
-        OperatingSystem.IsLinux() ||
-        OperatingSystem.IsMacOS() ||
-        OperatingSystem.IsAndroid();
+    internal static bool IsOperatingSystemSupported => NativeLibraryProbe.IsOperatingSystemSupported;
 
     /// <summary>
     /// Whether the RID-native library file is present next to the app. Probed
