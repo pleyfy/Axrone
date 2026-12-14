@@ -1388,3 +1388,262 @@ DRACO_AOT_ALWAYS_INLINE void emit_channel_vertex(
     }
 }
 
+[[nodiscard]] DRACO_AOT_NOINLINE inline StatusCode resolve_channels(
+    const draco::PointCloud& pc,
+    std::span<const AttributeExtractChannel> req,
+    std::uint32_t vertex_stride_in,
+    std::span<std::uint8_t> dst_bytes,
+    std::array<ResolvedChannel, kMaxAttributes>& out_channels,
+    std::uint32_t& out_stride,
+    bool& out_all_identity) noexcept {
+    if (req.empty() || req.size() > kMaxAttributes) [[unlikely]] {
+        return StatusCode::InvalidArgument;
+    }
+    const std::uint32_t num_points = pc.num_points();
+    const int num_attrs = pc.num_attributes();
+    if (num_attrs < 0) [[unlikely]] {
+        return StatusCode::DecodeFailed;
+    }
+
+    struct ByteRange final {
+        std::uint32_t begin;
+        std::uint32_t end;
+    };
+    std::array<ByteRange, kMaxAttributes> ranges{};
+    std::size_t max_end = 0u;
+    bool all_identity = true;
+
+    for (std::size_t i = 0u; i < req.size(); ++i) {
+        const AttributeExtractChannel& c = req[i];
+        if (c.flags != 0u) [[unlikely]] {
+            return StatusCode::InvalidArgument;
+        }
+        if (c.attribute_index < 0 || c.attribute_index >= num_attrs) [[unlikely]] {
+            return StatusCode::AttributeNotFound;
+        }
+        const draco::PointAttribute* const att = pc.attribute(c.attribute_index);
+        if (att == nullptr || att->buffer() == nullptr) [[unlikely]] {
+            return StatusCode::AttributeNotFound;
+        }
+        const DataType src_dt = from_draco_dt(att->data_type());
+        const std::uint32_t src_comp_sz = data_type_size(src_dt);
+        const auto comps = static_cast<std::uint32_t>(att->num_components());
+        if (src_comp_sz == 0u || comps == 0u || comps > 16u) [[unlikely]] {
+            return StatusCode::UnsupportedDataType;
+        }
+        const std::uint32_t dst_elem_bytes = output_format_elem_size(c.output_format, src_dt, comps);
+        if (dst_elem_bytes == 0u) [[unlikely]] {
+            return StatusCode::UnsupportedOutputFormat;
+        }
+        if (c.output_format == OutputFormat::SNorm10_10_10_2 && comps != 3u && comps != 4u) [[unlikely]] {
+            return StatusCode::UnsupportedOutputFormat;
+        }
+
+        const std::size_t src_elem_bytes =
+            static_cast<std::size_t>(comps) * static_cast<std::size_t>(src_comp_sz);
+        const std::int64_t raw_stride = att->byte_stride();
+        const std::int64_t raw_offset = att->byte_offset();
+        if (raw_offset < 0 || raw_stride < static_cast<std::int64_t>(src_elem_bytes)) [[unlikely]] {
+            return StatusCode::StrideMisaligned;
+        }
+        const auto src_stride = static_cast<std::size_t>(raw_stride);
+        const auto src_offset = static_cast<std::size_t>(raw_offset);
+        const std::size_t buf_sz = att->buffer()->data_size();
+        if (src_offset > buf_sz) [[unlikely]] {
+            return StatusCode::CorruptBitstream;
+        }
+
+        bool direct_id = false;
+        if (att->is_mapping_identity() && att->size() >= num_points) {
+            if (num_points == 0u) {
+                direct_id = true;
+            } else {
+                std::size_t prefix = 0u;
+                std::size_t req_src = 0u;
+                if (checked_mul(static_cast<std::size_t>(num_points - 1u), src_stride, prefix) &&
+                    checked_add(prefix, src_elem_bytes, req_src) &&
+                    req_src <= (buf_sz - src_offset)) {
+                    direct_id = true;
+                }
+            }
+        }
+        all_identity = all_identity && direct_id;
+
+        ResolvedChannel rc{};
+        rc.att = att;
+        rc.src_base = (buf_sz > src_offset) ? (att->buffer()->data() + src_offset) : nullptr;
+        rc.src_stride = src_stride;
+        rc.src_elem_bytes = src_elem_bytes;
+        rc.src_buffer_bytes = buf_sz - src_offset;
+        rc.dst_offset = c.dst_byte_offset;
+        rc.num_components = comps;
+        rc.att_size = static_cast<std::uint32_t>(att->size());
+        rc.src_dt = src_dt;
+        rc.dst_fmt = c.output_format;
+        rc.op = select_fast_op(src_dt, c.output_format, src_elem_bytes);
+        rc.direct_identity = direct_id;
+        out_channels[i] = rc;
+
+        std::size_t field_end = 0u;
+        if (!checked_add(static_cast<std::size_t>(c.dst_byte_offset),
+                         static_cast<std::size_t>(dst_elem_bytes),
+                         field_end) ||
+            field_end > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) [[unlikely]] {
+            return StatusCode::SizeOverflow;
+        }
+        const auto r_begin = c.dst_byte_offset;
+        const auto r_end = static_cast<std::uint32_t>(field_end);
+        for (std::size_t j = 0u; j < i; ++j) {
+            if (r_begin < ranges[j].end && ranges[j].begin < r_end) [[unlikely]] {
+                return StatusCode::OverlappingLayout;
+            }
+        }
+        ranges[i] = ByteRange{r_begin, r_end};
+        if (field_end > max_end) {
+            max_end = field_end;
+        }
+    }
+
+    std::uint32_t eff_stride = vertex_stride_in;
+    if (eff_stride == 0u && req.size() == 1u && req[0].dst_byte_offset == 0u) {
+        eff_stride = static_cast<std::uint32_t>(max_end);
+    }
+    if (eff_stride == 0u || max_end > static_cast<std::size_t>(eff_stride)) [[unlikely]] {
+        return StatusCode::StrideMisaligned;
+    }
+
+    if (num_points > 0u) {
+        if (dst_bytes.data() == nullptr) [[unlikely]] {
+            return StatusCode::NullPointer;
+        }
+        std::size_t prefix = 0u;
+        std::size_t req_dst = 0u;
+        if (!checked_mul(static_cast<std::size_t>(num_points - 1u),
+                         static_cast<std::size_t>(eff_stride),
+                         prefix) ||
+            !checked_add(prefix, max_end, req_dst)) [[unlikely]] {
+            return StatusCode::SizeOverflow;
+        }
+        if (dst_bytes.size() < req_dst) [[unlikely]] {
+            return StatusCode::BufferTooSmall;
+        }
+    }
+
+    out_stride = eff_stride;
+    out_all_identity = all_identity;
+    return StatusCode::Ok;
+}
+
+[[nodiscard]] inline StatusCode extract_channels_single_pass(
+    const draco::PointCloud& pc,
+    std::span<const AttributeExtractChannel> req,
+    std::uint32_t vertex_stride_in,
+    std::span<std::uint8_t> dst_bytes,
+    bool enable_simd) noexcept {
+    std::array<ResolvedChannel, kMaxAttributes> channels{};
+    std::uint32_t stride = 0u;
+    bool all_identity = false;
+    if (const StatusCode rc =
+            resolve_channels(pc, req, vertex_stride_in, dst_bytes, channels, stride, all_identity);
+        rc != StatusCode::Ok) [[unlikely]] {
+        return rc;
+    }
+
+    const std::uint32_t num_points = pc.num_points();
+    if (num_points == 0u) [[unlikely]] {
+        return StatusCode::Ok;
+    }
+
+    const std::size_t k = req.size();
+    const auto dst_stride = static_cast<std::size_t>(stride);
+    std::uint8_t* const dst_base = dst_bytes.data();
+
+    if (k == 1u && channels[0].direct_identity) {
+        const ResolvedChannel& ch = channels[0];
+        std::uint8_t* const d0 = dst_base + ch.dst_offset;
+        if (ch.op <= FastChannelOp::Copy16 &&
+            dst_stride == ch.src_elem_bytes &&
+            ch.src_stride == ch.src_elem_bytes) [[likely]] {
+            std::memcpy(d0, ch.src_base, static_cast<std::size_t>(num_points) * ch.src_elem_bytes);
+            return StatusCode::Ok;
+        }
+        if (ch.op == FastChannelOp::F32ToF16 &&
+            ch.src_stride == ch.src_elem_bytes &&
+            dst_stride == static_cast<std::size_t>(ch.num_components) * 2u &&
+            is_ptr_aligned(ch.src_base, alignof(float)) &&
+            is_ptr_aligned(d0, alignof(std::uint16_t))) {
+            convert_f32_to_f16_contiguous(
+                reinterpret_cast<std::uint16_t*>(d0),
+                reinterpret_cast<const float*>(ch.src_base),
+                static_cast<std::size_t>(num_points) * static_cast<std::size_t>(ch.num_components),
+                enable_simd);
+            return StatusCode::Ok;
+        }
+        if (ch.op == FastChannelOp::F32ToUNorm8 &&
+            ch.src_stride == ch.src_elem_bytes &&
+            dst_stride == static_cast<std::size_t>(ch.num_components) &&
+            is_ptr_aligned(ch.src_base, alignof(float))) {
+            convert_f32_to_unorm8_contiguous(
+                d0,
+                reinterpret_cast<const float*>(ch.src_base),
+                static_cast<std::size_t>(num_points) * static_cast<std::size_t>(ch.num_components),
+                enable_simd);
+            return StatusCode::Ok;
+        }
+    }
+
+    if (all_identity) [[likely]] {
+        std::uint32_t v = 0u;
+        for (; v + 4u <= num_points; v += 4u) {
+            if (v + 16u < num_points) {
+                for (std::size_t c = 0u; c < k; ++c) {
+                    DRACO_AOT_PREFETCH_R(
+                        channels[c].src_base + static_cast<std::size_t>(v + 16u) * channels[c].src_stride);
+                }
+            }
+            for (std::uint32_t u = 0u; u < 4u; ++u) {
+                const auto vi = static_cast<std::size_t>(v + u);
+                std::uint8_t* const vdst = dst_base + vi * dst_stride;
+                for (std::size_t c = 0u; c < k; ++c) {
+                    const ResolvedChannel& ch = channels[c];
+                    emit_channel_vertex(vdst + ch.dst_offset, ch.src_base + vi * ch.src_stride, ch);
+                }
+            }
+        }
+        for (; v < num_points; ++v) {
+            const auto vi = static_cast<std::size_t>(v);
+            std::uint8_t* const vdst = dst_base + vi * dst_stride;
+            for (std::size_t c = 0u; c < k; ++c) {
+                const ResolvedChannel& ch = channels[c];
+                emit_channel_vertex(vdst + ch.dst_offset, ch.src_base + vi * ch.src_stride, ch);
+            }
+        }
+        return StatusCode::Ok;
+    }
+
+    for (std::uint32_t v = 0u; v < num_points; ++v) {
+        const auto vi = static_cast<std::size_t>(v);
+        std::uint8_t* const vdst = dst_base + vi * dst_stride;
+        for (std::size_t c = 0u; c < k; ++c) {
+            const ResolvedChannel& ch = channels[c];
+            const std::uint8_t* src = nullptr;
+            if (ch.direct_identity) {
+                src = ch.src_base + vi * ch.src_stride;
+            } else {
+                const draco::AttributeValueIndex avi = ch.att->mapped_index(draco::PointIndex(v));
+                const std::uint32_t mapped = avi.value();
+                if (mapped >= ch.att_size) [[unlikely]] {
+                    return StatusCode::CorruptBitstream;
+                }
+                const std::size_t byte_off = static_cast<std::size_t>(mapped) * ch.src_stride;
+                if (byte_off > ch.src_buffer_bytes - ch.src_elem_bytes) [[unlikely]] {
+                    return StatusCode::CorruptBitstream;
+                }
+                src = ch.src_base + byte_off;
+            }
+            emit_channel_vertex(vdst + ch.dst_offset, src, ch);
+        }
+    }
+    return StatusCode::Ok;
+}
+
