@@ -2,7 +2,6 @@ namespace Axrone.Geometry.Tests;
 
 using Axrone.Geometry;
 using Axrone.Numeric;
-using Axrone.Utility.Backoff.SpinPolicies;
 
 using FluentAssertions;
 using Xunit;
@@ -11,7 +10,7 @@ public class QuadTreeTests
 {
     private static readonly Aabb2D s_root = new(0f, 0f, 16f, 16f);
 
-    private static QuadTree<int, AdaptiveSpinBackoff, NullQuadMetricsSink> CreateTree() =>
+    private static QuadTree<int> CreateTree() =>
         new(s_root, new QuadTreeConfig { MaxElementsPerNode = 4, MaxDepth = 8 });
 
     [Fact]
@@ -55,7 +54,7 @@ public class QuadTreeTests
     [Fact]
     public void Split_Redistributes_And_GrowsPools()
     {
-        using var tree = new QuadTree<int, AdaptiveSpinBackoff, NullQuadMetricsSink>(
+        using var tree = new QuadTree<int>(
             s_root,
             new QuadTreeConfig { MaxElementsPerNode = 2, MaxDepth = 8, InitialNodeCapacity = 4, InitialElementCapacity = 4 });
 
@@ -143,7 +142,7 @@ public class QuadTreeTests
     [Fact]
     public void Ctor_InvertedRoot_Throws()
     {
-        Action act = () => _ = new QuadTree<int, AdaptiveSpinBackoff, NullQuadMetricsSink>(
+        Action act = () => _ = new QuadTree<int>(
             new Aabb2D(new Vec2(5, 5), new Vec2(1, 1)));
 
         act.Should().Throw<ArgumentException>();
@@ -152,7 +151,7 @@ public class QuadTreeTests
     [Fact]
     public void Builder_BuildsConfiguredTree()
     {
-        using var tree = QuadTreeBuilder<int, AdaptiveSpinBackoff, NullQuadMetricsSink, QuadUnconfigured>
+        using var tree = QuadTreeBuilder<int, QuadUnconfigured>
             .Create()
             .WithBounds(s_root)
             .WithConfig(new QuadTreeConfig { MaxElementsPerNode = 4, MaxDepth = 8 })
@@ -161,19 +160,6 @@ public class QuadTreeTests
         tree.Insert(new Vec2(3, 3), 42).Should().BeTrue();
         tree.Count.Should().Be(1);
         tree.Bounds.Should().Be(s_root);
-    }
-
-    [Fact]
-    public void Builder_PolicyAndMetrics_Switch()
-    {
-        using var tree = QuadTreeBuilder<int, AdaptiveSpinBackoff, NullQuadMetricsSink, QuadUnconfigured>
-            .Create()
-            .WithBackoff<YieldingBackoff>()
-            .WithMetrics<NullQuadMetricsSink>()
-            .WithBounds(s_root)
-            .Build();
-
-        tree.Insert(new Vec2(3, 3), 1).Should().BeTrue();
     }
 
     [Fact]
@@ -206,29 +192,6 @@ public class QuadTreeTests
         tree.QueryRange(s_root, ref visitor);
 
         visitor.Count.Should().Be(1);
-    }
-
-    [Fact]
-    public void Complete_RejectsMutations()
-    {
-        using var tree = CreateTree();
-        tree.Insert(new Vec2(1, 1), 1);
-
-        tree.Complete();
-
-        Action insert = () => tree.Insert(new Vec2(2, 2), 2);
-        insert.Should().Throw<InvalidOperationException>();
-    }
-
-    [Fact]
-    public async Task DrainAsync_Settles()
-    {
-        using var tree = CreateTree();
-        tree.Insert(new Vec2(1, 1), 1);
-
-        await tree.DrainAsync();
-
-        tree.Count.Should().Be(1);
     }
 
     [Fact]

@@ -1,16 +1,14 @@
 namespace Axrone.Geometry;
 
-using Axrone.Utility.Backoff;
+using Axrone.Utility.Backoff.SpinPolicies;
 
 /// <summary>
 /// Query half of the point quad tree: box range scans behind a sequence lock
 /// with a locked retry fallback, best-first nearest search, and an
 /// allocation-free range enumerable over the live leaves.
 /// </summary>
-public sealed partial class QuadTree<T, TBackoff, TMetrics>
+public sealed partial class QuadTree<T>
     where T : unmanaged
-    where TBackoff : struct, Axrone.Utility.Backoff.ISpinBackoff
-    where TMetrics : struct, IQuadMetricsSink
 {
     /// <inheritdoc/>
     public void QueryRange<TVisitor>(in Aabb2D range, ref TVisitor visitor)
@@ -19,7 +17,7 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics>
         EnterOperation();
         try
         {
-            ThrowIfDisposedOrFaulted();
+            ThrowIfDisposed();
             int spinCount = 0;
 
             while (true)
@@ -36,24 +34,22 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics>
                         long version2 = Volatile.Read(ref _state.Version);
                         if (version == version2)
                         {
-                            TMetrics.RecordQuery(foundCount);
                             return;
                         }
                     }
                 }
 
                 visitor.Reset();
-                TBackoff.Advance(ref spinCount);
+                AdaptiveSpinBackoff.Advance(ref spinCount);
 
                 if (spinCount > MaxSpinBeforeLock)
                 {
                     lock (_syncLock)
                     {
-                        ThrowIfDisposedOrFaulted();
+                        ThrowIfDisposed();
                         visitor.Reset();
                         int foundCount = 0;
                         ExecuteRangeUnderLock(in range, ref visitor, ref foundCount);
-                        TMetrics.RecordQuery(foundCount);
                         return;
                     }
                 }
@@ -67,7 +63,7 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics>
 
     /// <summary>Exposes the range scan as an allocation-free enumerable; the tree is held for the walk.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public SpatialRangeEnumerable<T, TBackoff, TMetrics> EnumerateRange(in Aabb2D range) =>
+    public SpatialRangeEnumerable<T> EnumerateRange(in Aabb2D range) =>
         new(this, in range);
 
     /// <inheritdoc/>
@@ -76,7 +72,7 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics>
         EnterOperation();
         try
         {
-            ThrowIfDisposedOrFaulted();
+            ThrowIfDisposed();
             int spinCount = 0;
 
             while (true)
@@ -97,13 +93,13 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics>
                     }
                 }
 
-                TBackoff.Advance(ref spinCount);
+                AdaptiveSpinBackoff.Advance(ref spinCount);
 
                 if (spinCount > MaxSpinBeforeLock)
                 {
                     lock (_syncLock)
                     {
-                        ThrowIfDisposedOrFaulted();
+                        ThrowIfDisposed();
                         return ExecuteNearestUnderLock(in target);
                     }
                 }
@@ -479,19 +475,15 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics>
 /// held (operation entered) for the enumeration lifetime.
 /// </summary>
 /// <typeparam name="T">Payload type carried alongside the point.</typeparam>
-/// <typeparam name="TBackoff">Spin policy of the enumerated tree.</typeparam>
-/// <typeparam name="TMetrics">Instrumentation sink of the enumerated tree.</typeparam>
-public readonly ref struct SpatialRangeEnumerable<T, TBackoff, TMetrics>
+public readonly ref struct SpatialRangeEnumerable<T>
     where T : unmanaged
-    where TBackoff : struct, Axrone.Utility.Backoff.ISpinBackoff
-    where TMetrics : struct, IQuadMetricsSink
 {
-    private readonly QuadTree<T, TBackoff, TMetrics> _tree;
+    private readonly QuadTree<T> _tree;
     private readonly Aabb2D _range;
 
     /// <summary>Creates a range scan; prefer <c>EnumerateRange</c> on the tree.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal SpatialRangeEnumerable(QuadTree<T, TBackoff, TMetrics> tree, in Aabb2D range)
+    internal SpatialRangeEnumerable(QuadTree<T> tree, in Aabb2D range)
     {
         _tree = tree;
         _range = range;
@@ -499,7 +491,7 @@ public readonly ref struct SpatialRangeEnumerable<T, TBackoff, TMetrics>
 
     /// <summary>Returns the enumerator over the points in range.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public SpatialRangeEnumerator<T, TBackoff, TMetrics> GetEnumerator() => new(_tree, _range);
+    public SpatialRangeEnumerator<T> GetEnumerator() => new(_tree, _range);
 }
 
 /// <summary>
@@ -507,12 +499,8 @@ public readonly ref struct SpatialRangeEnumerable<T, TBackoff, TMetrics>
 /// (explicitly or via <see langword="foreach"/>) to release the tree.
 /// </summary>
 /// <typeparam name="T">Payload type carried alongside the point.</typeparam>
-/// <typeparam name="TBackoff">Spin policy of the enumerated tree.</typeparam>
-/// <typeparam name="TMetrics">Instrumentation sink of the enumerated tree.</typeparam>
-public ref struct SpatialRangeEnumerator<T, TBackoff, TMetrics>
+public ref struct SpatialRangeEnumerator<T>
     where T : unmanaged
-    where TBackoff : struct, Axrone.Utility.Backoff.ISpinBackoff
-    where TMetrics : struct, IQuadMetricsSink
 {
     [InlineArray(128)]
     private struct TraversalStack
@@ -520,7 +508,7 @@ public ref struct SpatialRangeEnumerator<T, TBackoff, TMetrics>
         private uint _element;
     }
 
-    private readonly QuadTree<T, TBackoff, TMetrics> _tree;
+    private readonly QuadTree<T> _tree;
     private readonly Aabb2D _range;
     private TraversalStack _stack;
     private int _stackPtr;
@@ -530,7 +518,7 @@ public ref struct SpatialRangeEnumerator<T, TBackoff, TMetrics>
 
     /// <summary>Creates an enumerator; prefer <c>EnumerateRange</c> on the tree.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal SpatialRangeEnumerator(QuadTree<T, TBackoff, TMetrics> tree, Aabb2D range)
+    internal SpatialRangeEnumerator(QuadTree<T> tree, Aabb2D range)
     {
         _tree = tree;
         _range = range;
