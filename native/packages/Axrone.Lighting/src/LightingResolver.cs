@@ -84,34 +84,34 @@ public sealed class LightingFrameResolver
         int maxSpot = Capacity.MaxSpotLights;
         int maxLocal = Capacity.MaxLocalLights;
 
-        _directionalDirections = GC.AllocateArray<float>(Math.Max(1, maxDir * 3), pinned: true);
-        _directionalColors = GC.AllocateArray<float>(Math.Max(1, maxDir * 3), pinned: true);
-        _directionalAmbientColors = GC.AllocateArray<float>(Math.Max(1, maxDir * 3), pinned: true);
-        _directionalIntensities = GC.AllocateArray<float>(Math.Max(1, maxDir), pinned: true);
+        _directionalDirections = new float[Math.Max(1, maxDir * 3)];
+        _directionalColors = new float[Math.Max(1, maxDir * 3)];
+        _directionalAmbientColors = new float[Math.Max(1, maxDir * 3)];
+        _directionalIntensities = new float[Math.Max(1, maxDir)];
 
-        _pointPositions = GC.AllocateArray<float>(Math.Max(1, maxPoint * 3), pinned: true);
-        _pointColors = GC.AllocateArray<float>(Math.Max(1, maxPoint * 3), pinned: true);
-        _pointIntensities = GC.AllocateArray<float>(Math.Max(1, maxPoint), pinned: true);
-        _pointRanges = GC.AllocateArray<float>(Math.Max(1, maxPoint), pinned: true);
-        _pointAttenuations = GC.AllocateArray<float>(Math.Max(1, maxPoint), pinned: true);
+        _pointPositions = new float[Math.Max(1, maxPoint * 3)];
+        _pointColors = new float[Math.Max(1, maxPoint * 3)];
+        _pointIntensities = new float[Math.Max(1, maxPoint)];
+        _pointRanges = new float[Math.Max(1, maxPoint)];
+        _pointAttenuations = new float[Math.Max(1, maxPoint)];
 
-        _spotPositions = GC.AllocateArray<float>(Math.Max(1, maxSpot * 3), pinned: true);
-        _spotDirections = GC.AllocateArray<float>(Math.Max(1, maxSpot * 3), pinned: true);
-        _spotColors = GC.AllocateArray<float>(Math.Max(1, maxSpot * 3), pinned: true);
-        _spotIntensities = GC.AllocateArray<float>(Math.Max(1, maxSpot), pinned: true);
-        _spotRanges = GC.AllocateArray<float>(Math.Max(1, maxSpot), pinned: true);
-        _spotInnerConeCosines = GC.AllocateArray<float>(Math.Max(1, maxSpot), pinned: true);
-        _spotOuterConeCosines = GC.AllocateArray<float>(Math.Max(1, maxSpot), pinned: true);
+        _spotPositions = new float[Math.Max(1, maxSpot * 3)];
+        _spotDirections = new float[Math.Max(1, maxSpot * 3)];
+        _spotColors = new float[Math.Max(1, maxSpot * 3)];
+        _spotIntensities = new float[Math.Max(1, maxSpot)];
+        _spotRanges = new float[Math.Max(1, maxSpot)];
+        _spotInnerConeCosines = new float[Math.Max(1, maxSpot)];
+        _spotOuterConeCosines = new float[Math.Max(1, maxSpot)];
 
-        _localKinds = GC.AllocateArray<int>(Math.Max(1, maxLocal), pinned: true);
-        _localPositions = GC.AllocateArray<float>(Math.Max(1, maxLocal * 3), pinned: true);
-        _localDirections = GC.AllocateArray<float>(Math.Max(1, maxLocal * 3), pinned: true);
-        _localColors = GC.AllocateArray<float>(Math.Max(1, maxLocal * 3), pinned: true);
-        _localIntensities = GC.AllocateArray<float>(Math.Max(1, maxLocal), pinned: true);
-        _localRanges = GC.AllocateArray<float>(Math.Max(1, maxLocal), pinned: true);
-        _localAttenuations = GC.AllocateArray<float>(Math.Max(1, maxLocal), pinned: true);
-        _localInnerConeCosines = GC.AllocateArray<float>(Math.Max(1, maxLocal), pinned: true);
-        _localOuterConeCosines = GC.AllocateArray<float>(Math.Max(1, maxLocal), pinned: true);
+        _localKinds = new int[Math.Max(1, maxLocal)];
+        _localPositions = new float[Math.Max(1, maxLocal * 3)];
+        _localDirections = new float[Math.Max(1, maxLocal * 3)];
+        _localColors = new float[Math.Max(1, maxLocal * 3)];
+        _localIntensities = new float[Math.Max(1, maxLocal)];
+        _localRanges = new float[Math.Max(1, maxLocal)];
+        _localAttenuations = new float[Math.Max(1, maxLocal)];
+        _localInnerConeCosines = new float[Math.Max(1, maxLocal)];
+        _localOuterConeCosines = new float[Math.Max(1, maxLocal)];
 
         _directionalScratch = new ScoredCandidate[maxDir];
         _pointScratch = new ScoredCandidate[maxPoint];
