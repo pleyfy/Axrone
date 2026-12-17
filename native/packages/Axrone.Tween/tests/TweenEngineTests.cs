@@ -134,23 +134,12 @@ public class TweenEngineTests
     }
 
     [Fact]
-    public void Complete_StopsScheduling()
+    public void Dispose_StopsScheduling()
     {
-        using var engine = Create(out _);
-        engine.Complete();
+        var engine = Create(out _);
+        engine.Dispose();
 
         engine.TryPlay(Linear(0f, 1f, 1f), out _).Should().BeFalse();
-    }
-
-    [Fact]
-    public void Fault_Propagates()
-    {
-        using var engine = Create(out _);
-        engine.Complete(new InvalidOperationException("engine fault"));
-
-        var act = () => engine.Update();
-
-        act.Should().Throw<InvalidOperationException>().WithMessage("engine fault");
     }
 
     [Fact]
