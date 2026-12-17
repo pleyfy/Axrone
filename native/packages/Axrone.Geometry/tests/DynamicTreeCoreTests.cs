@@ -145,29 +145,4 @@ public class DynamicTreeCoreTests
         tree.Count.Should().Be(200);
         tree.Capacity.Should().BeGreaterThanOrEqualTo(399);
     }
-
-    [Fact]
-    public void Complete_ThenInsert_ThrowsInvalidOperation()
-    {
-        var tree = CreateTree();
-
-        tree.Complete();
-
-        var act = () => tree.Insert(s_unitBox, "payload");
-
-        act.Should().Throw<InvalidOperationException>();
-    }
-
-    [Fact]
-    public async Task DrainAsync_Completes()
-    {
-        var tree = CreateTree();
-        tree.Insert(s_unitBox, "first");
-        tree.Insert(s_unitBox, "second");
-        tree.Complete();
-
-        var act = () => tree.DrainAsync().AsTask();
-
-        await act.Should().NotThrowAsync();
-    }
 }

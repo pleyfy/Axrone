@@ -38,16 +38,12 @@ internal struct BvhConcurrencyShield
 public sealed partial class BvhPipeline<TPrimitive> :
     IRaycaster<TPrimitive>,
     IBatchRaycaster<TPrimitive>,
-    ISpatialLifecycle,
     IDisposable,
-    IAsyncDisposable,
     IHierarchyMetrics
     where TPrimitive : unmanaged, IPrimitiveGeometry<TPrimitive>
 {
     private const int StateActive = 1;
-    private const int StateDraining = 2;
-    private const int StateDisposed = 3;
-    private const int StateFaulted = 4;
+    private const int StateDisposed = 2;
 
     private struct SahBin
     {
@@ -64,7 +60,6 @@ public sealed partial class BvhPipeline<TPrimitive> :
 
     private readonly int _nodeCount;
     private readonly int _primitiveCount;
-    private ExceptionDispatchInfo? _fatalError;
     private int _disposalFlag;
 
     /// <inheritdoc/>
@@ -734,39 +729,9 @@ public sealed partial class BvhPipeline<TPrimitive> :
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void VerifyStatePermitsTraversal(int state)
     {
-        if (state == StateFaulted)
-        {
-            _fatalError?.Throw();
-        }
-        if (state is StateDisposed or StateDraining)
+        if (state == StateDisposed)
         {
             ThrowHelper.ThrowObjectDisposed(nameof(BvhPipeline<TPrimitive>));
-        }
-    }
-
-    /// <inheritdoc/>
-    public void Complete(Exception? error = null)
-    {
-        if (error != null)
-        {
-            _fatalError = ExceptionDispatchInfo.Capture(error);
-            Interlocked.Exchange(ref _metrics.Status, StateFaulted);
-        }
-        else
-        {
-            Interlocked.CompareExchange(ref _metrics.Status, StateDraining, StateActive);
-        }
-    }
-
-    /// <inheritdoc/>
-    public async ValueTask DrainAsync(CancellationToken cancellationToken = default)
-    {
-        Complete();
-
-        while (Volatile.Read(ref _metrics.InFlightQueries) > 0)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            await Task.Yield();
         }
     }
 
@@ -784,29 +749,6 @@ public sealed partial class BvhPipeline<TPrimitive> :
         while (Volatile.Read(ref _metrics.InFlightQueries) > 0)
         {
             spinner.SpinOnce();
-        }
-
-        lock (_lifecycleLock)
-        {
-            _nodes.Dispose();
-            _indices.Dispose();
-            _primitives.Dispose();
-        }
-    }
-
-    /// <inheritdoc/>
-    public async ValueTask DisposeAsync()
-    {
-        if (Interlocked.Exchange(ref _disposalFlag, 1) != 0)
-        {
-            return;
-        }
-
-        Interlocked.Exchange(ref _metrics.Status, StateDisposed);
-
-        while (Volatile.Read(ref _metrics.InFlightQueries) > 0)
-        {
-            await Task.Yield();
         }
 
         lock (_lifecycleLock)

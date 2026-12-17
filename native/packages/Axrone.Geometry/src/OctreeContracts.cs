@@ -81,7 +81,7 @@ public interface IOctreeWriter<T> where T : unmanaged
 /// shared bulk-drain lifecycle.
 /// </summary>
 /// <typeparam name="T">Payload type carried alongside the handle.</typeparam>
-public interface IOctreeIndex<T> : IOctreeReader<T>, IOctreeWriter<T>, ISpatialLifecycle, IDisposable, IAsyncDisposable
+public interface IOctreeIndex<T> : IOctreeReader<T>, IOctreeWriter<T>, IDisposable
     where T : unmanaged
 {
 }

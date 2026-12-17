@@ -91,16 +91,7 @@ public sealed class NativeOctree<T> : IOctreeIndex<T> where T : unmanaged
         _inner.FindNearest(in point, maxDistance);
 
     /// <inheritdoc/>
-    public void Complete(Exception? error = null) => _inner.Complete(error);
-
-    /// <inheritdoc/>
-    public ValueTask DrainAsync(CancellationToken cancellationToken = default) => _inner.DrainAsync(cancellationToken);
-
-    /// <inheritdoc/>
     public void Dispose() => _inner.Dispose();
-
-    /// <inheritdoc/>
-    public ValueTask DisposeAsync() => _inner.DisposeAsync();
 }
 
 /// <summary>Builder state before any choice is made.</summary>

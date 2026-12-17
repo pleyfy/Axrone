@@ -106,9 +106,7 @@ internal struct TraversalStack128
 /// </summary>
 /// <remarks>
 /// Memory comes from 64-byte aligned native blocks released at dispose; a
-/// finalizer frees them when disposal is skipped. <see cref="DrainAsync"/>
-/// is a graceful shutdown: it closes the stream, waits out the in-flight
-/// operations and disposes the tree.
+/// finalizer frees them when disposal is skipped.
 /// </remarks>
 /// <typeparam name="T">Payload type carried alongside the handle.</typeparam>
 /// <typeparam name="TPartition">Split/collapse policy.</typeparam>
@@ -120,7 +118,6 @@ public sealed partial class NativeOctree<T, TPartition, TMetrics> : IOctreeIndex
 {
     private readonly Lock _gate = new();
     private readonly Aabb3D _rootBounds;
-    private ExceptionDispatchInfo? _faultInfo;
 
     private int _state;
     private int _inFlightOperations;
@@ -470,48 +467,6 @@ public sealed partial class NativeOctree<T, TPartition, TMetrics> : IOctreeIndex
     }
 
     /// <inheritdoc/>
-    public void Complete(Exception? error = null)
-    {
-        if (error is not null)
-        {
-            _faultInfo = ExceptionDispatchInfo.Capture(error);
-            Interlocked.Exchange(ref _state, OctreeState.Faulted);
-            return;
-        }
-
-        int current = Volatile.Read(ref _state);
-        while (current == OctreeState.Active)
-        {
-            int witnessed = Interlocked.CompareExchange(ref _state, OctreeState.Draining, current);
-            if (witnessed == current)
-            {
-                break;
-            }
-
-            current = witnessed;
-        }
-    }
-
-    /// <inheritdoc/>
-    public async ValueTask DrainAsync(CancellationToken cancellationToken = default)
-    {
-        Complete();
-
-        SpinWait spinner = default;
-        while (Volatile.Read(ref _inFlightOperations) > 0)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            spinner.SpinOnce();
-            if (spinner.NextSpinWillYield)
-            {
-                await Task.Yield();
-            }
-        }
-
-        await DisposeAsync().ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
     public unsafe void Dispose()
     {
         if (Interlocked.Exchange(ref _state, OctreeState.Disposed) == OctreeState.Disposed)
@@ -536,14 +491,6 @@ public sealed partial class NativeOctree<T, TPartition, TMetrics> : IOctreeIndex
         }
 
         GC.SuppressFinalize(this);
-    }
-
-    /// <inheritdoc/>
-    public unsafe ValueTask DisposeAsync()
-    {
-        Dispose();
-        GC.SuppressFinalize(this);
-        return ValueTask.CompletedTask;
     }
 
     internal unsafe ref OctreeNode NodeAt(uint index) => ref _nodes[index];
