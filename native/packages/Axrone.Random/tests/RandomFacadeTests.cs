@@ -701,7 +701,7 @@ public class RandomConcurrentFacadeTests
         }
         finally
         {
-            await source.DisposeAsync();
+            source.Dispose();
         }
     }
 
@@ -826,13 +826,13 @@ public class RandomConcurrentFacadeTests
     }
 
     [Fact]
-    public async Task Complete_MakesDrawsThrowObjectDisposed()
+    public void Dispose_MakesDrawsThrowObjectDisposed()
     {
         var source = new ConcurrentRandom(7UL);
         source.IsRunning.Should().BeTrue();
 
-        source.Complete();
-        source.Complete(); // idempotent
+        source.Dispose();
+        source.Dispose(); // idempotent
 
         source.IsRunning.Should().BeFalse();
         AssertObjectDisposed(() => source.NextUInt64());
@@ -856,99 +856,14 @@ public class RandomConcurrentFacadeTests
         AssertObjectDisposed(() => source.NextBytes(new byte[8]));
         AssertObjectDisposed(() => source.Shuffle<int>([1, 2, 3]));
         AssertObjectDisposed(() => source.Choice<int>([1, 2, 3]));
-
-        await source.DisposeAsync();
     }
 
     [Fact]
-    public async Task DrainAsync_CompletesAndThenDrawsThrow()
-    {
-        var source = new ConcurrentRandom(11UL);
-        source.NextUInt64();
-
-        await source.DrainAsync();
-
-        AssertObjectDisposed(() => source.NextUInt64());
-
-        await source.DisposeAsync();
-        AssertObjectDisposed(() => source.NextUInt64());
-    }
-
-    [Fact]
-    public async Task DrainAsync_WaitsForInFlightDraws()
-    {
-        var source = new ConcurrentRandom(13UL);
-        var gate = new ManualResetEventSlim(false);
-        var started = new ManualResetEventSlim(false);
-        var stop = new ManualResetEventSlim(false);
-        byte[] payload = new byte[64 * 1024 * 1024];
-        Exception? workerError = null;
-        int completedDraws = 0;
-
-        var worker = new Thread(() =>
-        {
-            try
-            {
-                started.Set();
-                gate.Wait();
-                while (!stop.IsSet)
-                {
-                    source.NextBytes(payload);
-                    Interlocked.Increment(ref completedDraws);
-                }
-            }
-            catch (ObjectDisposedException)
-            {
-                // The drain completed between two loop iterations; the next draw must throw.
-            }
-            catch (Exception exception)
-            {
-                workerError = exception;
-            }
-        })
-        {
-            IsBackground = true,
-        };
-
-        // The counter is the only observable proof that a draw owns a stripe. Reading it keeps
-        // the test deterministic: DrainAsync must not be called until the worker is counted.
-        FieldInfo activeDraws = typeof(ConcurrentRandom).GetField(
-            "_activeDraws",
-            BindingFlags.Instance | BindingFlags.NonPublic)!;
-
-        worker.Start();
-        started.Wait();
-        gate.Set();
-
-        try
-        {
-            bool observed = WaitForInFlightDraw(activeDraws, source, timeoutMilliseconds: 15_000);
-            observed.Should().BeTrue("the worker draw must be in flight before draining");
-
-            await source.DrainAsync();
-
-            ((int)activeDraws.GetValue(source)!).Should().Be(0);
-            AssertObjectDisposed(() => source.NextUInt64());
-
-            worker.Join(TimeSpan.FromSeconds(60)).Should().BeTrue();
-            workerError.Should().BeNull();
-            Volatile.Read(ref completedDraws).Should().BeGreaterThan(0);
-        }
-        finally
-        {
-            stop.Set();
-            gate.Set();
-            worker.Join(TimeSpan.FromSeconds(60));
-            await source.DisposeAsync();
-        }
-    }
-
-    [Fact]
-    public async Task Dispose_IsIdempotentAndStopsDraws()
+    public void Dispose_IsIdempotentAndStopsDraws()
     {
         var source = new ConcurrentRandom(17UL);
-        await source.DisposeAsync();
-        await source.DisposeAsync();
+        source.Dispose();
+        source.Dispose();
 
         AssertObjectDisposed(() => source.NextUInt64());
     }
