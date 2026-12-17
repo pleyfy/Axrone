@@ -198,9 +198,8 @@ internal sealed class FilteredConsumer<TEvent, TConsumer, TFilter> : IEventConsu
     }
 }
 
-public class EventHub<TEvent, TBackoff, TMetricsSink> : EventHubContext<TEvent>, IEventHub<TEvent>
+public class EventHub<TEvent, TBackoff> : EventHubContext<TEvent>, IEventHub<TEvent>
     where TBackoff : struct, ISpinBackoff
-    where TMetricsSink : struct, IEventMetricsSink
 {
     private const int StatusActive = 0;
     private const int StatusCompleting = 1;
@@ -354,7 +353,6 @@ public class EventHub<TEvent, TBackoff, TMetricsSink> : EventHubContext<TEvent>,
                 detachedHead = next;
             }
 
-            TMetricsSink.OnPublished(assignedSequence, (nuint)dispatchedCount, (nuint)signaledWaiters);
             return new PublishResult(assignedSequence, dispatchedCount, signaledWaiters);
         }
         finally
@@ -410,7 +408,6 @@ public class EventHub<TEvent, TBackoff, TMetricsSink> : EventHubContext<TEvent>,
         }
 
         EnqueueWaiter(nodeIndex);
-        TMetricsSink.OnWaiterEnqueued(Volatile.Read(ref _consumer.ActiveWaitersCount));
 
         return new ValueTask<TEvent>(node, node.Version);
     }
@@ -445,7 +442,6 @@ public class EventHub<TEvent, TBackoff, TMetricsSink> : EventHubContext<TEvent>,
         try
         {
             EnqueueWaiter(nodeIndex);
-            TMetricsSink.OnWaiterEnqueued(Volatile.Read(ref _consumer.ActiveWaitersCount));
 
             bool signaled = node.SyncSignal.Wait(timeout, cancellationToken);
             if (signaled)
@@ -567,7 +563,6 @@ public class EventHub<TEvent, TBackoff, TMetricsSink> : EventHubContext<TEvent>,
         if (fault is not null)
         {
             _fatalFault = ExceptionDispatchInfo.Capture(fault);
-            TMetricsSink.OnFaultRecorded(fault);
         }
 
         int previous = Interlocked.CompareExchange(ref _producer.State, targetState, StatusActive);
@@ -605,7 +600,6 @@ public class EventHub<TEvent, TBackoff, TMetricsSink> : EventHubContext<TEvent>,
     public async ValueTask DrainAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        TMetricsSink.OnDrainPhaseStarted();
 
         Volatile.Write(ref _consumer.DrainSignaled, 1);
         TBackoff.Initialize(out int spinCycles);
@@ -622,8 +616,6 @@ public class EventHub<TEvent, TBackoff, TMetricsSink> : EventHubContext<TEvent>,
                 await Task.Yield();
             }
         }
-
-        TMetricsSink.OnDrainPhaseCompleted();
     }
 
     /// <summary>
@@ -905,7 +897,7 @@ public class EventHub<TEvent, TBackoff, TMetricsSink> : EventHubContext<TEvent>,
     {
         if (Volatile.Read(ref _producer.State) == StatusDisposed)
         {
-            ThrowHelper.ThrowObjectDisposed(nameof(EventHub<TEvent, TBackoff, TMetricsSink>));
+            ThrowHelper.ThrowObjectDisposed(nameof(EventHub<TEvent, TBackoff>));
         }
     }
 
@@ -956,7 +948,7 @@ public class EventHub<TEvent, TBackoff, TMetricsSink> : EventHubContext<TEvent>,
     }
 }
 
-public sealed class EventHub<TEvent> : EventHub<TEvent, AdaptiveSpinBackoff, NullMetricsSink>
+public sealed class EventHub<TEvent> : EventHub<TEvent, AdaptiveSpinBackoff>
 {
     public EventHub() : base(new EventHubOptions()) { }
     public EventHub(EventHubOptions options) : base(options) { }

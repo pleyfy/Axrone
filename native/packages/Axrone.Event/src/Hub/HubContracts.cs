@@ -22,15 +22,6 @@ public interface IEventVisitor<TEvent> where TEvent : allows ref struct
     void Visit(scoped in TEvent evt);
 }
 
-public interface IEventMetricsSink
-{
-    static abstract void OnPublished(SequenceNumber sequence, nuint subscriberCount, nuint waitersSignaled);
-    static abstract void OnWaiterEnqueued(int poolRemaining);
-    static abstract void OnDrainPhaseStarted();
-    static abstract void OnDrainPhaseCompleted();
-    static abstract void OnFaultRecorded(Exception error);
-}
-
 public interface IEventPublisher<TEvent>
 {
     SequenceNumber Cursor { get; }
@@ -68,24 +59,6 @@ public interface IEventHub<TEvent> :
     IEventReader<TEvent>,
     IEventHubLifecycle
 {
-}
-
-public readonly struct NullMetricsSink : IEventMetricsSink
-{
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void OnPublished(SequenceNumber sequence, nuint subscriberCount, nuint waitersSignaled) { }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void OnWaiterEnqueued(int poolRemaining) { }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void OnDrainPhaseStarted() { }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void OnDrainPhaseCompleted() { }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void OnFaultRecorded(Exception error) { }
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 8)]
