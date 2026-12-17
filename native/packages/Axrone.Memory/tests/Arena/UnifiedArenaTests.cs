@@ -95,20 +95,6 @@ public class UnifiedArenaPolicyTests
         YieldingBackoff.Advance(ref yielding);
         yielding.Should().Be(1);
     }
-
-    [Fact]
-    public void NullSink_AcceptsCalls()
-    {
-        Action act = () =>
-        {
-            NullMetricsSink.OnChunkAllocated(ByteSize.FromBytes(8));
-            NullMetricsSink.OnChunkFreed(ByteSize.FromBytes(8));
-            NullMetricsSink.OnAllocationFailed(ByteSize.FromBytes(8));
-            NullMetricsSink.OnReset(ByteSize.FromBytes(8));
-        };
-
-        act.Should().NotThrow();
-    }
 }
 
 public class UnifiedArenaOptionsTests

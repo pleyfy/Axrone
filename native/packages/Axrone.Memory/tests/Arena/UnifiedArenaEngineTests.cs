@@ -124,40 +124,6 @@ public sealed class UnifiedArenaEngineTests : IDisposable
     }
 
     [Fact]
-    public void Complete_BlocksFurtherAllocations()
-    {
-        var arena = NewArena();
-        _arena = arena;
-
-        arena.Complete();
-
-        Action act = () => arena.AllocateSpan<int>(4);
-        act.Should().Throw<InvalidOperationException>();
-    }
-
-    [Fact]
-    public void Complete_WithError_RethrowsFault()
-    {
-        var arena = NewArena();
-        _arena = arena;
-        var failure = new InvalidOperationException("boom");
-
-        arena.Complete(failure);
-
-        Action act = () => arena.AllocateSpan<int>(4);
-        act.Should().Throw<InvalidOperationException>().WithMessage("boom");
-    }
-
-    [Fact]
-    public async Task DrainAsync_ReturnsWhenIdle()
-    {
-        using var arena = NewArena();
-        _arena = null;
-
-        await arena.DrainAsync();
-    }
-
-    [Fact]
     public void Dispose_IsIdempotent_AndPoisonsUse()
     {
         var arena = NewArena();
@@ -198,7 +164,7 @@ public sealed class UnifiedArenaEngineTests : IDisposable
     [Fact]
     public void FixedPolicy_KeepsUniformChunks()
     {
-        using var arena = new Arena<FixedGrowthPolicy, AdaptiveSpinBackoff, NullMetricsSink>(new ArenaOptions
+        using var arena = new Arena<FixedGrowthPolicy>(new ArenaOptions
         {
             InitialChunkSize = ByteSize.FromBytes(4096),
             MaxChunkSize = ByteSize.FromBytes(4096)

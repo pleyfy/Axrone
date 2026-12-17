@@ -90,13 +90,11 @@ public readonly struct ArenaBuilder<TPhase> where TPhase : struct
 /// <summary>Build entry points enabled once the builder is configured.</summary>
 public static class ConfiguredArenaBuilderExtensions
 {
-    /// <summary>Builds an arena with explicit policies.</summary>
+    /// <summary>Builds an arena with an explicit growth policy.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static Arena<TGrowth, TBackoff, TMetrics> Build<TGrowth, TBackoff, TMetrics>(
+    public static Arena<TGrowth> Build<TGrowth>(
         this ArenaBuilder<ConfiguredArenaState> builder)
         where TGrowth : struct, IArenaGrowthPolicy
-        where TBackoff : struct, ISpinBackoff
-        where TMetrics : struct, IArenaMetricsSink
     {
         ArenaOptions options = new()
         {
@@ -105,7 +103,7 @@ public static class ConfiguredArenaBuilderExtensions
             DefaultAlignment = builder._defaultAlignment,
             ZeroOnReset = builder._zeroOnReset
         };
-        return new Arena<TGrowth, TBackoff, TMetrics>(options);
+        return new Arena<TGrowth>(options);
     }
 
     /// <summary>Builds an arena with the default policies.</summary>
