@@ -2,7 +2,7 @@ namespace Axrone.Terrain;
 
 /// <summary>
 /// Interleaved terrain mesh in the GPU-ready <see cref="TerrainVertex"/> layout. Use
-/// <see cref="TerrainEngine{TSurface,TBackoff,TObserver}.BuildChunkVertexMesh"/> or the
+/// <see cref="TerrainEngine{TSurface,TObserver}.BuildChunkVertexMesh"/> or the
 /// allocation-free span overload to fill it.
 /// </summary>
 public sealed class TerrainVertexMesh

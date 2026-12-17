@@ -1,13 +1,12 @@
 namespace Axrone.Terrain;
 
 /// <summary>
-/// Convenience engine closed over the seeded value-noise surface, the adaptive spin backoff
-/// and the no-op lifecycle observer. Use
-/// <see cref="TerrainEngine{TSurface,TBackoff,TObserver}"/> directly when a custom surface or
+/// Convenience engine closed over the seeded value-noise surface and the no-op lifecycle observer.
+/// Use <see cref="TerrainEngine{TSurface,TObserver}"/> directly when a custom surface or
 /// observer is needed.
 /// </summary>
 public sealed class TerrainChunkEngine
-    : TerrainEngine<SeededNoiseSurface, AdaptiveSpinBackoff, NoOpLifecyclePolicy>
+    : TerrainEngine<SeededNoiseSurface, NoOpLifecyclePolicy>
 {
     /// <summary>Creates a seeded chunk engine.</summary>
     /// <param name="options">Engine configuration.</param>

@@ -49,7 +49,7 @@ public static class TerrainChunkLod
 }
 
 /// <summary>LOD mesh extraction for committed chunks.</summary>
-public partial class TerrainEngine<TSurface, TBackoff, TObserver>
+public partial class TerrainEngine<TSurface, TObserver>
 {
     /// <summary>
     /// Writes a skirted LOD mesh into caller-owned buffers. Positions stay chunk-local and

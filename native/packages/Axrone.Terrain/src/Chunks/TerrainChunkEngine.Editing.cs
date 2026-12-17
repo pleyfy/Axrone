@@ -5,7 +5,7 @@ namespace Axrone.Terrain;
 /// a reader never observes a half-applied brush, and smoothing snapshots all affected
 /// chunks before writing so the result does not depend on iteration order.
 /// </summary>
-public partial class TerrainEngine<TSurface, TBackoff, TObserver>
+public partial class TerrainEngine<TSurface, TObserver>
 {
     /// <summary>Applies a height brush around a world-space position.</summary>
     /// <param name="worldX">Brush center X.</param>

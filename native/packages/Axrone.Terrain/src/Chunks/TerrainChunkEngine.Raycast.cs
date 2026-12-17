@@ -20,7 +20,7 @@ public readonly record struct TerrainChunkHit(
 /// cells of each resident chunk, and each cell tests its two triangles with the library
 /// Möller-Trumbore implementation. No allocation and no per-cell AABB test.
 /// </summary>
-public partial class TerrainEngine<TSurface, TBackoff, TObserver>
+public partial class TerrainEngine<TSurface, TObserver>
 {
     private const float HitEpsilon = 1e-4f;
 
