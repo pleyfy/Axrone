@@ -81,3 +81,74 @@ public interface IQuadIndex<TValue> : IQuadReader<TValue>, IQuadWriter<TValue>, 
     where TValue : unmanaged
 {
 }
+
+public ref struct SpanBufferVisitor<TValue> : IQuadVisitor<TValue>
+    where TValue : unmanaged
+{
+    private readonly Span<TValue> _destination;
+
+    public SpanBufferVisitor(Span<TValue> destination)
+    {
+        _destination = destination;
+        Count = 0;
+    }
+
+    public int Count { get; private set; }
+
+    public bool Visit(QuadHandle handle, in Aabb2D bounds, in TValue value)
+    {
+        if ((uint)Count < (uint)_destination.Length)
+        {
+            _destination[Count++] = value;
+            return true;
+        }
+
+        return false;
+    }
+
+    public void Reset() => Count = 0;
+}
+
+public ref struct HitSpanVisitor<TValue> : IQuadVisitor<TValue>
+    where TValue : unmanaged
+{
+    private readonly Span<QuadHit<TValue>> _destination;
+
+    public HitSpanVisitor(Span<QuadHit<TValue>> destination)
+    {
+        _destination = destination;
+        Count = 0;
+    }
+
+    public int Count { get; private set; }
+
+    public bool Visit(QuadHandle handle, in Aabb2D bounds, in TValue value)
+    {
+        if ((uint)Count < (uint)_destination.Length)
+        {
+            _destination[Count++] = new QuadHit<TValue>(handle, bounds, value);
+            return true;
+        }
+
+        return false;
+    }
+
+    public void Reset() => Count = 0;
+}
+
+internal interface IQuadRegionFilter
+{
+    static abstract bool Accept(in Aabb2D region, in Aabb2D item);
+}
+
+internal readonly struct QuadOverlapFilter : IQuadRegionFilter
+{
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool Accept(in Aabb2D region, in Aabb2D item) => region.Overlaps(in item);
+}
+
+internal readonly struct QuadContainsFilter : IQuadRegionFilter
+{
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool Accept(in Aabb2D region, in Aabb2D item) => region.Contains(in item);
+}
