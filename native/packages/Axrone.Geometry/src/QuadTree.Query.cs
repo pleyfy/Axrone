@@ -104,6 +104,35 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         public float Metric;
     }
 
+    internal static uint ComputeOverlapMask(float[] bounds, int baseOffset, int count, in Aabb2D region)
+    {
+        if (Vector256.IsHardwareAccelerated)
+        {
+            return ComputeOverlapMask256(
+                bounds,
+                baseOffset,
+                count,
+                Vector256.Create(region.Min.X),
+                Vector256.Create(region.Min.Y),
+                Vector256.Create(region.Max.X),
+                Vector256.Create(region.Max.Y));
+        }
+
+        if (Vector128.IsHardwareAccelerated)
+        {
+            return ComputeOverlapMask128(
+                bounds,
+                baseOffset,
+                count,
+                Vector128.Create(region.Min.X),
+                Vector128.Create(region.Min.Y),
+                Vector128.Create(region.Max.X),
+                Vector128.Create(region.Max.Y));
+        }
+
+        return ComputeOverlapMaskScalar(bounds, baseOffset, count, in region);
+    }
+
     private static void ValidateRegion(in Aabb2D region)
     {
         if (!IsOrderedAndFinite(in region))
@@ -182,6 +211,25 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         return true;
     }
 
+    private static uint ComputeOverlapMask256(
+        float[] bounds,
+        int baseOffset,
+        int count,
+        Vector256<float> qMinX,
+        Vector256<float> qMinY,
+        Vector256<float> qMaxX,
+        Vector256<float> qMaxY)
+    {
+        ref float b = ref bounds[baseOffset];
+        Vector256<float> hit =
+            Vector256.LessThanOrEqual(Vector256.LoadUnsafe(ref b), qMaxX) &
+            Vector256.GreaterThanOrEqual(Vector256.LoadUnsafe(ref Unsafe.Add(ref b, 16)), qMinX) &
+            Vector256.LessThanOrEqual(Vector256.LoadUnsafe(ref Unsafe.Add(ref b, 8)), qMaxY) &
+            Vector256.GreaterThanOrEqual(Vector256.LoadUnsafe(ref Unsafe.Add(ref b, 24)), qMinY);
+        uint validMask = (1u << count) - 1u;
+        return Vector256.ExtractMostSignificantBits(hit) & validMask;
+    }
+
     private static uint ComputeOverlapMask128(
         float[] bounds,
         int baseOffset,
@@ -228,6 +276,26 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         }
 
         return mask;
+    }
+
+    private static uint ComputeDistanceMask256(
+        float[] bounds,
+        int baseOffset,
+        int count,
+        Vector256<float> qPx,
+        Vector256<float> qPy,
+        Vector256<float> qMaxDistSq)
+    {
+        ref float b = ref bounds[baseOffset];
+        Vector256<float> dx = Vector256.Max(
+            Vector256.Max(Vector256.LoadUnsafe(ref b) - qPx, qPx - Vector256.LoadUnsafe(ref Unsafe.Add(ref b, 16))),
+            Vector256<float>.Zero);
+        Vector256<float> dy = Vector256.Max(
+            Vector256.Max(Vector256.LoadUnsafe(ref Unsafe.Add(ref b, 8)) - qPy, qPy - Vector256.LoadUnsafe(ref Unsafe.Add(ref b, 24))),
+            Vector256<float>.Zero);
+        Vector256<float> distSq = (dx * dx) + (dy * dy);
+        uint validMask = (1u << count) - 1u;
+        return Vector256.ExtractMostSignificantBits(Vector256.LessThanOrEqual(distSq, qMaxDistSq)) & validMask;
     }
 
     private static uint ComputeDistanceMask128(
