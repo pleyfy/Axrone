@@ -1,147 +1,83 @@
 namespace Axrone.Geometry;
 
-/// <summary>
-/// Callback invoked for every point a 2D range query reaches. The visitor is a
-/// generic type parameter at the query site, so a traversal closes over the
-/// callback type rather than a delegate instance.
-/// </summary>
-/// <typeparam name="T">Payload type carried alongside the point.</typeparam>
-public interface IQuadVisitor<T> where T : unmanaged
+public interface IQuadVisitor<TValue>
+    where TValue : unmanaged
 {
-    /// <summary>Reports one point inside the range.</summary>
-    /// <returns><see langword="true"/> to keep traversing; <see langword="false"/> to stop early.</returns>
-    bool Visit(in Vec2 point, in T value);
+    bool Visit(QuadHandle handle, in Aabb2D bounds, in TValue value);
 
-    /// <summary>Clears the accumulated state so a retried traversal restarts clean.</summary>
     void Reset();
 }
 
-/// <summary>
-/// Read half of a 2D point index: range scans and nearest search over the
-/// fixed root bounds the tree was built with.
-/// </summary>
-/// <typeparam name="T">Payload type carried alongside the point.</typeparam>
-public interface IQuadReader<T> where T : unmanaged
+public interface IQuadRayVisitor<TValue>
+    where TValue : unmanaged
 {
-    /// <summary>Number of live elements in the tree.</summary>
-    int Count { get; }
+    bool Visit(QuadHandle handle, in Aabb2D bounds, in TValue value, float distance);
 
-    /// <summary>Fixed root bounds the tree was built with.</summary>
-    Aabb2D Bounds { get; }
-
-    /// <summary>Reports every point inside <paramref name="range"/> to a visitor.</summary>
-    void QueryRange<TVisitor>(in Aabb2D range, ref TVisitor visitor)
-        where TVisitor : IQuadVisitor<T>, allows ref struct;
-
-    /// <summary>Returns the nearest element to <paramref name="target"/>, or an empty answer.</summary>
-    NearestQueryResult<T> FindNearest(in Vec2 target);
-
-    /// <summary>Returns the nearest element to <paramref name="target"/> through out-params.</summary>
-    bool FindNearest(in Vec2 target, out Vec2 foundPoint, out T foundValue, out float distanceSquared);
+    void Reset();
 }
 
-/// <summary>
-/// Write half of a 2D point index, kept apart from reads so a consumer that
-/// only queries can never trigger a structural change.
-/// </summary>
-/// <typeparam name="T">Payload type carried alongside the point.</typeparam>
-public interface IQuadWriter<T> where T : unmanaged
+public interface IQuadReader<TValue>
+    where TValue : unmanaged
 {
-    /// <summary>Adds a point; <see langword="false"/> when it falls outside the root bounds.</summary>
-    bool TryInsert(in Vec2 point, in T value);
+    int Count { get; }
 
-    /// <summary>Drops a point; <see langword="false"/> when no such point is stored.</summary>
-    bool TryRemove(in Vec2 point, in T value);
+    Aabb2D Bounds { get; }
 
-    /// <summary>Adds a point; <see langword="false"/> when it falls outside the root bounds.</summary>
-    bool Insert(in Vec2 point, in T value);
+    bool IsEmpty { get; }
 
-    /// <summary>Drops a point; <see langword="false"/> when no such point is stored.</summary>
-    bool Remove(in Vec2 point, in T value);
+    bool IsAlive(QuadHandle handle);
 
-    /// <summary>Drops every element, keeping the pool for reuse.</summary>
+    bool TryGetBounds(QuadHandle handle, out Aabb2D bounds);
+
+    bool TryGetValue(QuadHandle handle, out TValue value);
+
+    int QueryOverlaps<TVisitor>(in Aabb2D region, ref TVisitor visitor)
+        where TVisitor : struct, IQuadVisitor<TValue>, allows ref struct;
+
+    int QueryContains<TVisitor>(in Aabb2D region, ref TVisitor visitor)
+        where TVisitor : struct, IQuadVisitor<TValue>, allows ref struct;
+
+    int QueryPoint<TVisitor>(float x, float y, ref TVisitor visitor)
+        where TVisitor : struct, IQuadVisitor<TValue>, allows ref struct;
+
+    int QueryCircle<TVisitor>(float centerX, float centerY, float radius, ref TVisitor visitor)
+        where TVisitor : struct, IQuadVisitor<TValue>, allows ref struct;
+
+    int QueryRaycast<TVisitor>(in Ray2D ray, float maxDistance, ref TVisitor visitor)
+        where TVisitor : struct, IQuadRayVisitor<TValue>, allows ref struct;
+
+    bool TryRaycastFirst(in Ray2D ray, float maxDistance, out QuadHandle handle, out Aabb2D bounds, out TValue value, out float distance);
+
+    NearestQueryResult<TValue> FindNearest(in Vec2 target);
+
+    bool FindNearest(in Vec2 target, out QuadHit<TValue> hit, out float distanceSquared);
+
+    int CountOverlaps(in Aabb2D region);
+
+    bool AnyOverlap(in Aabb2D region);
+
+    int CollectOverlaps(in Aabb2D region, Span<QuadHandle> destination);
+}
+
+public interface IQuadWriter<TValue>
+    where TValue : unmanaged
+{
+    QuadHandle Insert(in Aabb2D bounds, in TValue value);
+
+    bool TryInsert(in Aabb2D bounds, in TValue value, out QuadHandle handle);
+
+    bool Remove(QuadHandle handle);
+
+    bool Update(QuadHandle handle, in Aabb2D newBounds);
+
+    bool Update(QuadHandle handle, in Aabb2D newBounds, in TValue newValue);
+
+    bool TryUpdateValue(QuadHandle handle, in TValue value);
+
     void Clear();
 }
 
-/// <summary>
-/// Combined contract of a 2D point index: handled reads, handled writes and
-/// the shared bulk-drain lifecycle. The reader and writer halves are spelled
-/// out on this one interface (rather than reusing the 3D box-keyed contracts)
-/// because points and boxes never mix: a 2D point query has no fattening
-/// margin and no generational handle.
-/// </summary>
-/// <typeparam name="T">Payload type carried alongside the point.</typeparam>
-public interface IQuadIndex<T> : IQuadReader<T>, IQuadWriter<T>, IDisposable
-    where T : unmanaged
+public interface IQuadIndex<TValue> : IQuadReader<TValue>, IQuadWriter<TValue>, IDisposable
+    where TValue : unmanaged
 {
-}
-
-/// <summary>Visitor buffering values into a caller-provided span; a full span stops the walk.</summary>
-/// <typeparam name="T">Payload type carried alongside the point.</typeparam>
-public ref struct SpanBufferVisitor<T> : IQuadVisitor<T> where T : unmanaged
-{
-    private readonly Span<T> _destination;
-
-    /// <summary>Values collected so far.</summary>
-    public int Count { get; private set; }
-
-    /// <summary>Creates a visitor over <paramref name="destination"/>.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public SpanBufferVisitor(Span<T> destination)
-    {
-        _destination = destination;
-        Count = 0;
-    }
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Visit(in Vec2 point, in T value)
-    {
-        if ((uint)Count < (uint)_destination.Length)
-        {
-            _destination[Count++] = value;
-            return true;
-        }
-
-        return false;
-    }
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Reset() => Count = 0;
-}
-
-/// <summary>Visitor buffering point payloads into a caller-provided span; a full span stops the walk.</summary>
-/// <typeparam name="T">Payload type carried alongside the point.</typeparam>
-public ref struct ElementSpanVisitor<T> : IQuadVisitor<T> where T : unmanaged
-{
-    private readonly Span<SpatialElement<T>> _destination;
-
-    /// <summary>Elements collected so far.</summary>
-    public int Count { get; private set; }
-
-    /// <summary>Creates a visitor over <paramref name="destination"/>.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ElementSpanVisitor(Span<SpatialElement<T>> destination)
-    {
-        _destination = destination;
-        Count = 0;
-    }
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Visit(in Vec2 point, in T value)
-    {
-        if ((uint)Count < (uint)_destination.Length)
-        {
-            _destination[Count++] = new SpatialElement<T>(point, value);
-            return true;
-        }
-
-        return false;
-    }
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Reset() => Count = 0;
 }
