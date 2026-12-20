@@ -468,12 +468,112 @@ public partial class QuadTree<TValue, TPlacement, TSplit> : IQuadIndex<TValue>
         Volatile.Write(ref _chunkLinks, links);
     }
 
+    private int AllocateNodeBlock()
+    {
+        int freeHead = _freeNodeBlockHead;
+        if (freeHead >= 0)
+        {
+            _freeNodeBlockHead = _nodes[freeHead].FirstChildIndex;
+            return freeHead;
+        }
+
+        int block = _nodeHighWater;
+        _nodeHighWater = block + 4;
+        return block;
+    }
+
+    private void InsertIntoNodeChunk(int nodeIdx, int entryIdx, uint generation, in Aabb2D bounds)
+    {
+        int head = _nodes[nodeIdx].HeadChunk;
+        int chunkIdx;
+        int lane;
+
+        if (head < 0 || _chunkLinks[head].Count == LanesPerChunk)
+        {
+            EnsureChunkCapacity(_chunkHighWater + 1);
+            int freeChunk = _freeChunkHead;
+            if (freeChunk >= 0)
+            {
+                _freeChunkHead = _chunkLinks[freeChunk].Next;
+                chunkIdx = freeChunk;
+            }
+            else
+            {
+                chunkIdx = _chunkHighWater++;
+            }
+
+            _activeChunkCount++;
+            lane = 0;
+            WriteLaneBounds(chunkIdx, lane, in bounds);
+            _chunkLanes[(chunkIdx << ChunkLaneShift) + lane] = ((ulong)generation << 32) | (uint)entryIdx;
+            SetEntryLocation(entryIdx, nodeIdx, chunkIdx, lane);
+            ref ChunkLink link = ref _chunkLinks[chunkIdx];
+            link.Next = _nodes[nodeIdx].HeadChunk;
+            link.Count = 1;
+            Volatile.Write(ref _nodes[nodeIdx].HeadChunk, chunkIdx);
+            return;
+        }
+
+        chunkIdx = head;
+        lane = _chunkLinks[head].Count;
+        WriteLaneBounds(chunkIdx, lane, in bounds);
+        _chunkLanes[(chunkIdx << ChunkLaneShift) + lane] = ((ulong)generation << 32) | (uint)entryIdx;
+        SetEntryLocation(entryIdx, nodeIdx, chunkIdx, lane);
+        _chunkLinks[head].Count = lane + 1;
+    }
+
     private void SetEntryLocation(int entryIdx, int nodeIdx, int chunkIdx, int lane)
     {
         ref QuadEntryMeta meta = ref _entryMeta[entryIdx];
         meta.NodeIndex = nodeIdx;
         meta.ChunkIndex = chunkIdx;
         meta.Lane = lane;
+    }
+
+    private void ReleaseChunk(int chunkIdx)
+    {
+        ref ChunkLink link = ref _chunkLinks[chunkIdx];
+        link.Count = 0;
+        link.Next = _freeChunkHead;
+        _freeChunkHead = chunkIdx;
+        _activeChunkCount--;
+    }
+
+    private int DetachEntryFromNode(int entryIdx)
+    {
+        ref QuadEntryMeta meta = ref _entryMeta[entryIdx];
+        int nodeIdx = meta.NodeIndex;
+        int chunkIdx = meta.ChunkIndex;
+        int lane = meta.Lane;
+        int headChunkIdx = _nodes[nodeIdx].HeadChunk;
+        ref ChunkLink headLink = ref _chunkLinks[headChunkIdx];
+        int lastLane = headLink.Count - 1;
+
+        if (chunkIdx != headChunkIdx || lane != lastLane)
+        {
+            Aabb2D movedBounds = ReadLaneBounds(headChunkIdx, lastLane);
+            WriteLaneBounds(chunkIdx, lane, in movedBounds);
+            ulong movedPacked = _chunkLanes[(headChunkIdx << ChunkLaneShift) + lastLane];
+            _chunkLanes[(chunkIdx << ChunkLaneShift) + lane] = movedPacked;
+            int movedEntryIdx = (int)(uint)movedPacked;
+            _entryMeta[movedEntryIdx].ChunkIndex = chunkIdx;
+            _entryMeta[movedEntryIdx].Lane = lane;
+        }
+
+        headLink.Count = lastLane;
+        if (lastLane == 0)
+        {
+            _nodes[nodeIdx].HeadChunk = headLink.Next;
+            ReleaseChunk(headChunkIdx);
+        }
+
+        _nodes[nodeIdx].ItemCount--;
+        for (int cur = nodeIdx; cur >= 0; cur = _nodeParents[cur])
+        {
+            _nodes[cur].SubtreeCount--;
+        }
+
+        return nodeIdx;
     }
 
     private Aabb2D ReadLaneBounds(int chunkIdx, int lane)
