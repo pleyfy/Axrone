@@ -310,6 +310,85 @@ public partial class QuadTree<TValue, TPlacement, TSplit> : IQuadIndex<TValue>
         }
     }
 
+    public void Clear()
+    {
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            lock (_syncLock)
+            {
+                ThrowIfDisposed();
+                BeginMutation();
+                try
+                {
+                    ulong nextEpoch = _epoch + 1UL;
+                    Volatile.Write(ref _epoch, nextEpoch == 0UL ? 1UL : nextEpoch);
+                    _entryHighWater = 0;
+                    _freeEntryHead = -1;
+                    _chunkHighWater = 0;
+                    _activeChunkCount = 0;
+                    _freeChunkHead = -1;
+                    _freeNodeBlockHead = -1;
+                    Volatile.Write(ref _count, 0);
+                    InitRootNode();
+                }
+                finally
+                {
+                    EndMutation();
+                }
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    public void Reserve(int elementCapacity)
+    {
+        if (elementCapacity < 0)
+        {
+            ThrowHelper.ThrowArgumentOutOfRange(nameof(elementCapacity));
+        }
+
+        long chunkTargetLong = ((long)elementCapacity + LanesPerChunk - 1) >> ChunkLaneShift;
+        if (chunkTargetLong > MaxChunkCapacity)
+        {
+            ThrowHelper.ThrowInvalidOperation("QuadTree chunk capacity overflowed.");
+        }
+
+        int chunkTarget = (int)chunkTargetLong;
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            lock (_syncLock)
+            {
+                ThrowIfDisposed();
+                if (elementCapacity <= _entryMeta.Length && chunkTarget <= _chunkLinks.Length)
+                {
+                    return;
+                }
+
+                BeginMutation();
+                try
+                {
+                    EnsureEntryCapacity(elementCapacity);
+                    EnsureChunkCapacity(chunkTarget);
+                }
+                finally
+                {
+                    EndMutation();
+                }
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
     public void Dispose()
     {
         Dispose(true);
