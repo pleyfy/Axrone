@@ -139,6 +139,43 @@ public class QuadTreeOracleTests
         }
     }
 
+    [Fact]
+    public void HandleRecycle_OldHandlesStayDead()
+    {
+        uint state = Seed ^ 0x777U;
+        using QuadTree<int, TightPlacementPolicy, FineSplitPolicy> tree = new(in s_root);
+        List<QuadHandle> retired = [];
+        QuadHandle previous = QuadHandle.Invalid;
+
+        for (int i = 0; i < 64; i++)
+        {
+            Aabb2D box = RandomBox(ref state);
+            QuadHandle handle = tree.Insert(in box, i);
+            tree.Remove(handle).Should().BeTrue();
+            retired.Add(handle);
+
+            if (previous.IsValid)
+            {
+                previous.Index.Should().Be(handle.Index);
+                previous.Generation.Should().NotBe(handle.Generation);
+            }
+
+            previous = handle;
+        }
+
+        foreach (QuadHandle handle in retired)
+        {
+            tree.IsAlive(handle).Should().BeFalse();
+            tree.Remove(handle).Should().BeFalse();
+            tree.TryGetValue(handle, out _).Should().BeFalse();
+        }
+
+        QuadHandle live = tree.Insert(Box(1f, 1f, 2f, 2f), 999);
+        tree.IsAlive(live).Should().BeTrue();
+        tree.Count.Should().Be(1);
+        retired.Should().OnlyContain(h => h != live);
+    }
+
     private static void VerifyOverlapQuery<TTree>(
         TTree tree,
         List<(int Id, Aabb2D Box)> items,
