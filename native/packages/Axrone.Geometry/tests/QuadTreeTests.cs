@@ -463,6 +463,86 @@ public class QuadTreeTests
     }
 
     [Fact]
+    public void Remove_CollapsesMergedNodes_AndReusesNodeBlock()
+    {
+        QuadTree<int, TightPlacementPolicy, BalancedSplitPolicy> tree = new(
+            in s_root,
+            new QuadTreeConfig { InitialNodeCapacity = 4, InitialElementCapacity = 16 });
+
+        using (tree)
+        {
+            QuadHandle[] handles = new QuadHandle[9];
+            float[] xs = [2f, 10.5f, 2f, 10.5f, 3f, 11f, 3f, 11f, 5f];
+            float[] ys = [2f, 2f, 10.5f, 10.5f, 3f, 3f, 11f, 11f, 5f];
+            for (int i = 0; i < handles.Length; i++)
+            {
+                Aabb2D box = Box(xs[i], ys[i], 0.5f, 0.5f);
+                handles[i] = tree.Insert(in box, i);
+            }
+
+            tree.NodeHighWater.Should().Be(5);
+
+            for (int i = 0; i < 5; i++)
+            {
+                tree.Remove(handles[i]).Should().BeTrue();
+            }
+
+            tree.FreeNodeBlockHead.Should().Be(1);
+            tree.NodeHighWater.Should().Be(5);
+            tree.Count.Should().Be(4);
+
+            float[] extraXs = [6f, 12f, 6f, 12f, 7f];
+            float[] extraYs = [6f, 13f, 13f, 6f, 7f];
+            for (int i = 0; i < extraXs.Length; i++)
+            {
+                Aabb2D box = Box(extraXs[i], extraYs[i], 0.5f, 0.5f);
+                tree.Insert(in box, 100 + i).IsValid.Should().BeTrue();
+            }
+
+            tree.NodeHighWater.Should().Be(5);
+            tree.FreeNodeBlockHead.Should().Be(-1);
+        }
+    }
+
+    [Fact]
+    public void Reserve_PreallocatesCapacity()
+    {
+        using QuadTree<int> tree = CreateTree();
+
+        Action negative = () => tree.Reserve(-1);
+        negative.Should().Throw<ArgumentOutOfRangeException>();
+
+        tree.Reserve(128);
+        tree.Insert(Box(1f, 1f, 1f, 1f), 1).IsValid.Should().BeTrue();
+        tree.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public void TrimExcess_ReleasesUnusedCapacity()
+    {
+        using QuadTree<int> tree = CreateTree();
+        for (int i = 0; i < 32; i++)
+        {
+            Aabb2D box = Box(i * 0.25f, i * 0.25f, 0.2f, 0.2f);
+            tree.Insert(in box, i).IsValid.Should().BeTrue();
+        }
+
+        tree.Count.Should().Be(32);
+        tree.EntryHighWater.Should().Be(32);
+
+        tree.Clear();
+        tree.TrimExcess();
+
+        tree.NodeHighWater.Should().Be(1);
+        tree.EntryHighWater.Should().Be(0);
+        tree.ActiveChunkCount.Should().Be(0);
+
+        QuadHandle handle = tree.Insert(Box(1f, 1f, 1f, 1f), 1);
+        tree.IsAlive(handle).Should().BeTrue();
+        tree.Count.Should().Be(1);
+    }
+
+    [Fact]
     public void QueryPoint_ReportsBoxesContainingPoint()
     {
         using QuadTree<int> tree = CreateTree();
