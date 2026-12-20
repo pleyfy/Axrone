@@ -180,6 +180,109 @@ public class QuadTreeTests
     }
 
     [Fact]
+    public void Update_MovesItem_ToNewRegion()
+    {
+        using QuadTree<int> tree = CreateTree();
+        QuadHandle handle = tree.Insert(Box(1f, 1f, 2f, 2f), 42);
+        Aabb2D moved = Box(12f, 12f, 2f, 2f);
+
+        tree.Update(handle, in moved).Should().BeTrue();
+
+        Span<int> buffer = stackalloc int[4];
+        SpanBufferVisitor<int> oldVisitor = new(buffer);
+        tree.QueryOverlaps(Box(0f, 0f, 4f, 4f), ref oldVisitor).Should().Be(0);
+
+        SpanBufferVisitor<int> newVisitor = new(buffer);
+        tree.QueryOverlaps(Box(11f, 11f, 4f, 4f), ref newVisitor).Should().Be(1);
+        buffer[0].Should().Be(42);
+
+        tree.TryGetBounds(handle, out Aabb2D stored).Should().BeTrue();
+        stored.Should().Be(moved);
+        tree.IsAlive(handle).Should().BeTrue();
+    }
+
+    [Fact]
+    public void Update_WithValue_ReplacesPayload()
+    {
+        using QuadTree<int> tree = CreateTree();
+        QuadHandle handle = tree.Insert(Box(1f, 1f, 2f, 2f), 1);
+        Aabb2D moved = Box(11f, 11f, 2f, 2f);
+
+        tree.Update(handle, in moved, 9).Should().BeTrue();
+
+        tree.TryGetValue(handle, out int value).Should().BeTrue();
+        value.Should().Be(9);
+        tree.TryGetBounds(handle, out Aabb2D stored).Should().BeTrue();
+        stored.Should().Be(moved);
+    }
+
+    [Fact]
+    public void Update_OutsideRoot_IsRejected()
+    {
+        using QuadTree<int> tree = CreateTree();
+        Aabb2D original = Box(1f, 1f, 2f, 2f);
+        QuadHandle handle = tree.Insert(in original, 5);
+
+        tree.Update(handle, Box(30f, 30f, 1f, 1f)).Should().BeFalse();
+
+        tree.TryGetBounds(handle, out Aabb2D stored).Should().BeTrue();
+        stored.Should().Be(original);
+    }
+
+    [Fact]
+    public void TightPlacement_FitsInNode_AcceptsBoundaryTouchingItem()
+    {
+        Aabb2D boundary = Box(0f, 0f, 2f, 2f);
+        Aabb2D outside = new(-0.5f, 0f, 2f, 2f);
+
+        TightPlacementPolicy.FitsInNode(4f, 4f, 4f, 4f, in boundary).Should().BeTrue();
+        TightPlacementPolicy.FitsInNode(4f, 4f, 4f, 4f, in outside).Should().BeFalse();
+        TightPlacementPolicy.SelectChild(4f, 4f, 4f, 4f, in boundary).Should().Be(0);
+    }
+
+    [Fact]
+    public void Clear_DropsItems_AndInvalidatesHandles()
+    {
+        using QuadTree<int> tree = CreateTree();
+        QuadHandle a = tree.Insert(Box(1f, 1f, 1f, 1f), 1);
+        QuadHandle b = tree.Insert(Box(2f, 2f, 1f, 1f), 2);
+
+        tree.Clear();
+
+        tree.Count.Should().Be(0);
+        tree.IsEmpty.Should().BeTrue();
+        tree.IsAlive(a).Should().BeFalse();
+        tree.IsAlive(b).Should().BeFalse();
+        tree.Remove(a).Should().BeFalse();
+
+        Span<int> buffer = stackalloc int[4];
+        SpanBufferVisitor<int> visitor = new(buffer);
+        tree.QueryOverlaps(in s_root, ref visitor).Should().Be(0);
+
+        QuadHandle c = tree.Insert(Box(3f, 3f, 1f, 1f), 3);
+        c.IsValid.Should().BeTrue();
+        c.Epoch.Should().NotBe(a.Epoch);
+        tree.IsAlive(c).Should().BeTrue();
+    }
+
+    [Fact]
+    public void Handle_Generation_Advances_WhenSlotIsReused()
+    {
+        using QuadTree<int> tree = CreateTree();
+        QuadHandle first = tree.Insert(Box(1f, 1f, 1f, 1f), 1);
+        tree.Remove(first).Should().BeTrue();
+
+        QuadHandle second = tree.Insert(Box(2f, 2f, 1f, 1f), 2);
+
+        second.Index.Should().Be(first.Index);
+        second.Generation.Should().NotBe(first.Generation);
+        tree.IsAlive(first).Should().BeFalse();
+        tree.IsAlive(second).Should().BeTrue();
+        tree.TryGetValue(second, out int value).Should().BeTrue();
+        value.Should().Be(2);
+    }
+
+    [Fact]
     public void QueryPoint_ReportsBoxesContainingPoint()
     {
         using QuadTree<int> tree = CreateTree();
