@@ -153,6 +153,26 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         return QueryOverlaps(in point, ref visitor);
     }
 
+    public int QueryCircle<TVisitor>(float centerX, float centerY, float radius, ref TVisitor visitor)
+        where TVisitor : struct, IQuadVisitor<TValue>, allows ref struct
+    {
+        if (!float.IsFinite(centerX) || !float.IsFinite(centerY) || !float.IsFinite(radius) || radius < 0f)
+        {
+            ThrowHelper.ThrowArgumentOutOfRange(nameof(radius));
+        }
+
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            return QueryCircleCore(ref visitor, centerX, centerY, radius);
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
     public int CountOverlaps(in Aabb2D region)
     {
         CountingVisitor visitor = default;
@@ -686,6 +706,206 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
                     }
 
                     stack[sp++] = childIdx;
+                }
+            }
+        }
+
+        found = matched;
+        return true;
+    }
+
+    private int QueryCircleCore<TVisitor>(ref TVisitor visitor, float centerX, float centerY, float radius)
+        where TVisitor : struct, IQuadVisitor<TValue>, allows ref struct
+    {
+        if (Volatile.Read(ref _count) == 0)
+        {
+            return 0;
+        }
+
+        Aabb2D queryBounds = new(centerX - radius, centerY - radius, centerX + radius, centerY + radius);
+        float radiusSq = radius * radius;
+        int spinCount = 0;
+        while (true)
+        {
+            long version = Volatile.Read(ref _state.Version);
+            if ((version & 1L) == 0L)
+            {
+                QueryContext context = new(this);
+                int found = 0;
+                if (ExecuteCircle(ref context, in queryBounds, centerX, centerY, radiusSq, ref visitor, ref found) &&
+                    version == Volatile.Read(ref _state.Version))
+                {
+                    return found;
+                }
+            }
+
+            visitor.Reset();
+            AdaptiveSpinBackoff.Advance(ref spinCount);
+            if (spinCount > MaxSpinBeforeLock)
+            {
+                lock (_syncLock)
+                {
+                    ThrowIfDisposed();
+                    visitor.Reset();
+                    QueryContext context = new(this);
+                    int found = 0;
+                    if (!ExecuteCircle(ref context, in queryBounds, centerX, centerY, radiusSq, ref visitor, ref found))
+                    {
+                        ThrowHelper.ThrowInvalidOperation("QuadTree storage was inconsistent while locked.");
+                    }
+
+                    return found;
+                }
+            }
+        }
+    }
+
+    private bool ExecuteCircle<TVisitor>(
+        ref QueryContext context,
+        in Aabb2D queryBounds,
+        float centerX,
+        float centerY,
+        float radiusSq,
+        ref TVisitor visitor,
+        ref int found)
+        where TVisitor : struct, IQuadVisitor<TValue>, allows ref struct
+    {
+        Span<int> stack = stackalloc int[NodeStackCapacity];
+        int sp = 0;
+        stack[sp++] = 0;
+
+        int nodeLength = context.Nodes.Length;
+        bool use256 = Vector256.IsHardwareAccelerated;
+        bool use128 = !use256 && Vector128.IsHardwareAccelerated;
+        Vector256<float> q256Px = default;
+        Vector256<float> q256Py = default;
+        Vector256<float> q256RadiusSq = default;
+        Vector128<float> q128Px = default;
+        Vector128<float> q128Py = default;
+        Vector128<float> q128RadiusSq = default;
+        if (use256)
+        {
+            q256Px = Vector256.Create(centerX);
+            q256Py = Vector256.Create(centerY);
+            q256RadiusSq = Vector256.Create(radiusSq);
+        }
+        else if (use128)
+        {
+            q128Px = Vector128.Create(centerX);
+            q128Py = Vector128.Create(centerY);
+            q128RadiusSq = Vector128.Create(radiusSq);
+        }
+
+        int matched = 0;
+        while (sp > 0)
+        {
+            int nodeIdx = stack[--sp];
+            if ((uint)nodeIdx >= (uint)nodeLength || --context.Budget < 0)
+            {
+                return false;
+            }
+
+            QuadNode node = context.Nodes[nodeIdx];
+            int chunkIdx = node.HeadChunk;
+            while (chunkIdx >= 0)
+            {
+                if (--context.Budget < 0 || (uint)chunkIdx >= (uint)context.MaxChunk)
+                {
+                    return false;
+                }
+
+                ChunkLink link = context.ChunkLinks[chunkIdx];
+                int count = link.Count;
+                if ((uint)(count - 1) >= (uint)LanesPerChunk)
+                {
+                    return false;
+                }
+
+                int boundsBase = chunkIdx << ChunkBoundsShift;
+                uint mask = use256
+                    ? ComputeDistanceMask256(context.ChunkBounds, boundsBase, count, q256Px, q256Py, q256RadiusSq)
+                    : use128
+                        ? ComputeDistanceMask128(context.ChunkBounds, boundsBase, count, q128Px, q128Py, q128RadiusSq)
+                        : ComputeDistanceMaskScalar(context.ChunkBounds, boundsBase, count, centerX, centerY, radiusSq);
+
+                if (mask != 0)
+                {
+                    int laneBase = chunkIdx << ChunkLaneShift;
+                    do
+                    {
+                        int lane = BitOperations.TrailingZeroCount(mask);
+                        mask &= mask - 1u;
+
+                        Aabb2D itemBounds = new(
+                            context.ChunkBounds[boundsBase + lane],
+                            context.ChunkBounds[boundsBase + 8 + lane],
+                            context.ChunkBounds[boundsBase + 16 + lane],
+                            context.ChunkBounds[boundsBase + 24 + lane]);
+
+                        ulong packed = context.ChunkLanes[laneBase + lane];
+                        int entryIdx = (int)(uint)packed;
+                        if ((uint)entryIdx >= (uint)context.MaxEntry)
+                        {
+                            return false;
+                        }
+
+                        matched++;
+                        QuadHandle handle = new((uint)entryIdx, (uint)(packed >> 32), context.Epoch);
+                        if (!visitor.Visit(handle, in itemBounds, in context.Values[entryIdx]))
+                        {
+                            found = matched;
+                            return true;
+                        }
+                    }
+                    while (mask != 0);
+                }
+
+                chunkIdx = link.Next;
+            }
+
+            int firstChild = node.FirstChildIndex;
+            if (firstChild < 0)
+            {
+                continue;
+            }
+
+            if (nodeIdx == 0 && !TPlacement.CanRootChildrenOverlap(in _rootBounds, in queryBounds))
+            {
+                continue;
+            }
+
+            if (firstChild > nodeLength - 4)
+            {
+                return false;
+            }
+
+            uint childMask = TPlacement.ComputeChildMask(node.CenterX, node.CenterY, node.HalfX, node.HalfY, in queryBounds);
+            while (childMask != 0)
+            {
+                int offset = BitOperations.TrailingZeroCount(childMask);
+                childMask &= childMask - 1u;
+                int childIdx = firstChild + offset;
+                if (context.Nodes[childIdx].SubtreeCount > 0)
+                {
+                    TPlacement.GetChildBounds(
+                        node.CenterX,
+                        node.CenterY,
+                        node.HalfX,
+                        node.HalfY,
+                        offset,
+                        out float cMinX,
+                        out float cMinY,
+                        out float cMaxX,
+                        out float cMaxY);
+                    if (PointToAabbDistanceSq(centerX, centerY, cMinX, cMinY, cMaxX, cMaxY) <= radiusSq)
+                    {
+                        if (sp >= NodeStackCapacity)
+                        {
+                            return false;
+                        }
+
+                        stack[sp++] = childIdx;
+                    }
                 }
             }
         }
