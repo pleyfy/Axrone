@@ -342,6 +342,127 @@ public class QuadTreeTests
     }
 
     [Fact]
+    public void SpanBufferVisitor_StopsWhenFull()
+    {
+        using QuadTree<int> tree = CreateTree();
+        tree.Insert(Box(1f, 1f, 1f, 1f), 1);
+        tree.Insert(Box(2f, 2f, 1f, 1f), 2);
+        tree.Insert(Box(3f, 3f, 1f, 1f), 3);
+
+        Span<int> buffer = stackalloc int[1];
+        SpanBufferVisitor<int> visitor = new(buffer);
+        tree.QueryOverlaps(in s_root, ref visitor);
+
+        visitor.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public void Dispose_PoisonsOperations()
+    {
+        QuadTree<int> tree = CreateTree();
+        tree.Insert(Box(1f, 1f, 1f, 1f), 1);
+        tree.Dispose();
+
+        Action insert = () => tree.Insert(Box(2f, 2f, 1f, 1f), 2);
+        insert.Should().Throw<ObjectDisposedException>();
+
+        Span<int> buffer = stackalloc int[4];
+        SpanBufferVisitor<int> visitor = new(buffer);
+        bool threw = false;
+        try
+        {
+            tree.QueryOverlaps(in s_root, ref visitor);
+        }
+        catch (ObjectDisposedException)
+        {
+            threw = true;
+        }
+
+        threw.Should().BeTrue();
+    }
+
+    [Fact]
+    public void Dispose_WaitsForLiveEnumeration()
+    {
+        QuadTree<int> tree = CreateTree();
+        tree.Insert(Box(1f, 1f, 1f, 1f), 1);
+
+        QuadOverlapEnumerator<int, TightPlacementPolicy, BalancedSplitPolicy> enumerator =
+            tree.EnumerateOverlaps(in s_root).GetEnumerator();
+        enumerator.MoveNext().Should().BeTrue();
+
+        Task disposeTask = Task.Run(() => tree.Dispose());
+        Thread.Sleep(50);
+        disposeTask.IsCompleted.Should().BeFalse();
+
+        enumerator.Dispose();
+
+        long deadline = Environment.TickCount64 + 5000;
+        while (!disposeTask.IsCompleted)
+        {
+            if (Environment.TickCount64 > deadline)
+            {
+                Assert.Fail("Dispose did not complete after the enumerator was released.");
+            }
+
+            Thread.Sleep(0);
+        }
+
+        disposeTask.Exception.Should().BeNull();
+    }
+
+    [Fact]
+    public void Config_Guards_RejectInvalid()
+    {
+        Action nodeCapacity = () => _ = new QuadTreeConfig { InitialNodeCapacity = 3 };
+        Action elementCapacity = () => _ = new QuadTreeConfig { InitialElementCapacity = 0 };
+
+        nodeCapacity.Should().Throw<ArgumentOutOfRangeException>();
+        elementCapacity.Should().Throw<ArgumentOutOfRangeException>();
+    }
+
+    [Fact]
+    public void Config_Defaults_AreRealValues()
+    {
+        QuadTreeConfig config = new();
+
+        config.InitialNodeCapacity.Should().Be(256);
+        config.InitialElementCapacity.Should().Be(1024);
+    }
+
+    [Fact]
+    public void Ctor_InvalidRoot_Throws()
+    {
+        Action inverted = () => _ = new QuadTree<int>(new Aabb2D(new Vec2(5f, 5f), new Vec2(1f, 1f)));
+        Action flat = () => _ = new QuadTree<int>(new Aabb2D(new Vec2(1f, 1f), new Vec2(1f, 5f)));
+
+        inverted.Should().Throw<ArgumentException>();
+        flat.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public void Builder_BuildsConfiguredTree()
+    {
+        using QuadTree<int> tree = QuadTreeBuilder
+            .Create()
+            .WithBounds(in s_root)
+            .WithConfig(new QuadTreeConfig { InitialNodeCapacity = 8, InitialElementCapacity = 32 })
+            .Build<int>();
+
+        tree.Insert(Box(3f, 3f, 1f, 1f), 42).IsValid.Should().BeTrue();
+        tree.Count.Should().Be(1);
+        tree.Bounds.Should().Be(s_root);
+
+        using QuadTree<int, LoosePlacementPolicy, FineSplitPolicy> custom = QuadTreeBuilder
+            .Create()
+            .WithBounds(in s_root)
+            .Build<int, LoosePlacementPolicy, FineSplitPolicy>();
+
+        custom.Insert(Box(3f, 3f, 1f, 1f), 42).IsValid.Should().BeTrue();
+        custom.Count.Should().Be(1);
+    }
+
+    [Fact]
     public void QueryPoint_ReportsBoxesContainingPoint()
     {
         using QuadTree<int> tree = CreateTree();
