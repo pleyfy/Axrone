@@ -423,6 +423,74 @@ public partial class QuadTree<TValue, TPlacement, TSplit> : IQuadIndex<TValue>
         }
     }
 
+    public bool IsAlive(QuadHandle handle)
+    {
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            lock (_syncLock)
+            {
+                ThrowIfDisposed();
+                return TryResolveLiveEntry(in handle, out _);
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    public bool TryGetBounds(QuadHandle handle, out Aabb2D bounds)
+    {
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            lock (_syncLock)
+            {
+                ThrowIfDisposed();
+                if (!TryResolveLiveEntry(in handle, out int entryIdx))
+                {
+                    bounds = default;
+                    return false;
+                }
+
+                bounds = ReadEntryBounds(in _entryMeta[entryIdx]);
+                return true;
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    public bool TryGetValue(QuadHandle handle, out TValue value)
+    {
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            lock (_syncLock)
+            {
+                ThrowIfDisposed();
+                if (!TryResolveLiveEntry(in handle, out int entryIdx))
+                {
+                    value = default;
+                    return false;
+                }
+
+                value = _values[entryIdx];
+                return true;
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
     public void Dispose()
     {
         Dispose(true);
