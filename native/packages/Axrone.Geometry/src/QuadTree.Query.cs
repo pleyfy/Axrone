@@ -173,6 +173,95 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         }
     }
 
+    public int QueryRaycast<TVisitor>(in Ray2D ray, float maxDistance, ref TVisitor visitor)
+        where TVisitor : struct, IQuadRayVisitor<TValue>, allows ref struct
+    {
+        ValidateRayDistance(maxDistance);
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            return QueryRaycastCore(in ray, maxDistance, ref visitor);
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    public bool TryRaycastFirst(in Ray2D ray, float maxDistance, out QuadHandle handle, out Aabb2D bounds, out TValue value, out float distance)
+    {
+        ValidateRayDistance(maxDistance);
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            if (Volatile.Read(ref _count) == 0)
+            {
+                handle = QuadHandle.Invalid;
+                bounds = default;
+                value = default;
+                distance = 0f;
+                return false;
+            }
+
+            int spinCount = 0;
+            while (true)
+            {
+                long version = Volatile.Read(ref _state.Version);
+                if ((version & 1L) == 0L)
+                {
+                    QueryContext context = new(this);
+                    if (ExecuteRaycastFirst(
+                            ref context,
+                            in ray,
+                            maxDistance,
+                            out QuadHandle foundHandle,
+                            out Aabb2D foundBounds,
+                            out TValue foundValue,
+                            out float foundDistance,
+                            out bool foundAny) &&
+                        version == Volatile.Read(ref _state.Version))
+                    {
+                        handle = foundHandle;
+                        bounds = foundBounds;
+                        value = foundValue;
+                        distance = foundDistance;
+                        return foundAny;
+                    }
+                }
+
+                AdaptiveSpinBackoff.Advance(ref spinCount);
+                if (spinCount > MaxSpinBeforeLock)
+                {
+                    lock (_syncLock)
+                    {
+                        ThrowIfDisposed();
+                        QueryContext context = new(this);
+                        if (!ExecuteRaycastFirst(
+                                ref context,
+                                in ray,
+                                maxDistance,
+                                out handle,
+                                out bounds,
+                                out value,
+                                out distance,
+                                out bool found))
+                        {
+                            ThrowHelper.ThrowInvalidOperation("QuadTree storage was inconsistent while locked.");
+                        }
+
+                        return found;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
     public NearestQueryResult<TValue> FindNearest(in Vec2 target)
     {
         if (!float.IsFinite(target.X) || !float.IsFinite(target.Y))
@@ -945,6 +1034,322 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         }
 
         found = matched;
+        return true;
+    }
+
+    private int QueryRaycastCore<TVisitor>(in Ray2D ray, float maxDistance, ref TVisitor visitor)
+        where TVisitor : struct, IQuadRayVisitor<TValue>, allows ref struct
+    {
+        if (Volatile.Read(ref _count) == 0)
+        {
+            return 0;
+        }
+
+        int spinCount = 0;
+        while (true)
+        {
+            long version = Volatile.Read(ref _state.Version);
+            if ((version & 1L) == 0L)
+            {
+                QueryContext context = new(this);
+                int found = 0;
+                if (ExecuteRaycast(ref context, in ray, maxDistance, ref visitor, ref found) &&
+                    version == Volatile.Read(ref _state.Version))
+                {
+                    return found;
+                }
+            }
+
+            visitor.Reset();
+            AdaptiveSpinBackoff.Advance(ref spinCount);
+            if (spinCount > MaxSpinBeforeLock)
+            {
+                lock (_syncLock)
+                {
+                    ThrowIfDisposed();
+                    visitor.Reset();
+                    QueryContext context = new(this);
+                    int found = 0;
+                    if (!ExecuteRaycast(ref context, in ray, maxDistance, ref visitor, ref found))
+                    {
+                        ThrowHelper.ThrowInvalidOperation("QuadTree storage was inconsistent while locked.");
+                    }
+
+                    return found;
+                }
+            }
+        }
+    }
+
+    private bool ExecuteRaycast<TVisitor>(ref QueryContext context, in Ray2D ray, float maxDistance, ref TVisitor visitor, ref int found)
+        where TVisitor : struct, IQuadRayVisitor<TValue>, allows ref struct
+    {
+        Span<int> stack = stackalloc int[NodeStackCapacity];
+        int sp = 0;
+        stack[sp++] = 0;
+
+        Vec2 origin = ray.Origin;
+        Vec2 invDirection = ray.InvDirection;
+        int nodeLength = context.Nodes.Length;
+        int matched = 0;
+
+        while (sp > 0)
+        {
+            int nodeIdx = stack[--sp];
+            if ((uint)nodeIdx >= (uint)nodeLength || --context.Budget < 0)
+            {
+                return false;
+            }
+
+            QuadNode node = context.Nodes[nodeIdx];
+            int chunkIdx = node.HeadChunk;
+            while (chunkIdx >= 0)
+            {
+                if (--context.Budget < 0 || (uint)chunkIdx >= (uint)context.MaxChunk)
+                {
+                    return false;
+                }
+
+                ChunkLink link = context.ChunkLinks[chunkIdx];
+                int count = link.Count;
+                if ((uint)(count - 1) >= (uint)LanesPerChunk)
+                {
+                    return false;
+                }
+
+                int boundsBase = chunkIdx << ChunkBoundsShift;
+                int laneBase = chunkIdx << ChunkLaneShift;
+                for (int lane = 0; lane < count; lane++)
+                {
+                    Aabb2D itemBounds = new(
+                        context.ChunkBounds[boundsBase + lane],
+                        context.ChunkBounds[boundsBase + 8 + lane],
+                        context.ChunkBounds[boundsBase + 16 + lane],
+                        context.ChunkBounds[boundsBase + 24 + lane]);
+                    if (!TryIntersectRayAabb(origin, invDirection, maxDistance, in itemBounds, out float tHit))
+                    {
+                        continue;
+                    }
+
+                    ulong packed = context.ChunkLanes[laneBase + lane];
+                    int entryIdx = (int)(uint)packed;
+                    if ((uint)entryIdx >= (uint)context.MaxEntry)
+                    {
+                        return false;
+                    }
+
+                    matched++;
+                    QuadHandle handle = new((uint)entryIdx, (uint)(packed >> 32), context.Epoch);
+                    if (!visitor.Visit(handle, in itemBounds, in context.Values[entryIdx], tHit))
+                    {
+                        found = matched;
+                        return true;
+                    }
+                }
+
+                chunkIdx = link.Next;
+            }
+
+            int firstChild = node.FirstChildIndex;
+            if (firstChild < 0)
+            {
+                continue;
+            }
+
+            if (firstChild > nodeLength - 4)
+            {
+                return false;
+            }
+
+            for (int offset = 0; offset < 4; offset++)
+            {
+                int childIdx = firstChild + offset;
+                if (context.Nodes[childIdx].SubtreeCount > 0)
+                {
+                    TPlacement.GetChildBounds(
+                        node.CenterX,
+                        node.CenterY,
+                        node.HalfX,
+                        node.HalfY,
+                        offset,
+                        out float cMinX,
+                        out float cMinY,
+                        out float cMaxX,
+                        out float cMaxY);
+                    Aabb2D childBounds = new(cMinX, cMinY, cMaxX, cMaxY);
+                    if (TryIntersectRayAabb(origin, invDirection, maxDistance, in childBounds, out _))
+                    {
+                        if (sp >= NodeStackCapacity)
+                        {
+                            return false;
+                        }
+
+                        stack[sp++] = childIdx;
+                    }
+                }
+            }
+        }
+
+        found = matched;
+        return true;
+    }
+
+    private bool ExecuteRaycastFirst(
+        ref QueryContext context,
+        in Ray2D ray,
+        float maxDistance,
+        out QuadHandle foundHandle,
+        out Aabb2D foundBounds,
+        out TValue foundValue,
+        out float foundDistance,
+        out bool foundAny)
+    {
+        foundHandle = QuadHandle.Invalid;
+        foundBounds = default;
+        foundValue = default;
+        foundDistance = 0f;
+        foundAny = false;
+
+        float bestT = maxDistance;
+        bool found = false;
+        int bestEntryIdx = -1;
+        uint bestGeneration = 0;
+        Aabb2D bestBounds = default;
+
+        Vec2 origin = ray.Origin;
+        Vec2 invDirection = ray.InvDirection;
+
+        Span<NodeCandidate> stack = stackalloc NodeCandidate[NodeStackCapacity];
+        Span<NodeCandidate> childBuf = stackalloc NodeCandidate[4];
+        int sp = 0;
+        stack[sp++] = new NodeCandidate { NodeIndex = 0, Metric = 0f };
+        int nodeLength = context.Nodes.Length;
+
+        while (sp > 0)
+        {
+            NodeCandidate current = stack[--sp];
+            if (found ? current.Metric >= bestT : current.Metric > bestT)
+            {
+                continue;
+            }
+
+            int nodeIdx = current.NodeIndex;
+            if ((uint)nodeIdx >= (uint)nodeLength || --context.Budget < 0)
+            {
+                return false;
+            }
+
+            QuadNode node = context.Nodes[nodeIdx];
+            int chunkIdx = node.HeadChunk;
+            while (chunkIdx >= 0)
+            {
+                if (--context.Budget < 0 || (uint)chunkIdx >= (uint)context.MaxChunk)
+                {
+                    return false;
+                }
+
+                ChunkLink link = context.ChunkLinks[chunkIdx];
+                int count = link.Count;
+                if ((uint)(count - 1) >= (uint)LanesPerChunk)
+                {
+                    return false;
+                }
+
+                int boundsBase = chunkIdx << ChunkBoundsShift;
+                int laneBase = chunkIdx << ChunkLaneShift;
+                for (int lane = 0; lane < count; lane++)
+                {
+                    Aabb2D itemBounds = new(
+                        context.ChunkBounds[boundsBase + lane],
+                        context.ChunkBounds[boundsBase + 8 + lane],
+                        context.ChunkBounds[boundsBase + 16 + lane],
+                        context.ChunkBounds[boundsBase + 24 + lane]);
+                    if (TryIntersectRayAabb(origin, invDirection, bestT, in itemBounds, out float t) &&
+                        (!found || t < bestT))
+                    {
+                        ulong packed = context.ChunkLanes[laneBase + lane];
+                        int entryIdx = (int)(uint)packed;
+                        if ((uint)entryIdx >= (uint)context.MaxEntry)
+                        {
+                            return false;
+                        }
+
+                        found = true;
+                        bestT = t;
+                        bestEntryIdx = entryIdx;
+                        bestGeneration = (uint)(packed >> 32);
+                        bestBounds = itemBounds;
+                        if (t == 0f)
+                        {
+                            foundAny = true;
+                            foundHandle = new QuadHandle((uint)entryIdx, bestGeneration, context.Epoch);
+                            foundBounds = bestBounds;
+                            foundValue = context.Values[entryIdx];
+                            foundDistance = 0f;
+                            return true;
+                        }
+                    }
+                }
+
+                chunkIdx = link.Next;
+            }
+
+            int firstChild = node.FirstChildIndex;
+            if (firstChild < 0)
+            {
+                continue;
+            }
+
+            if (firstChild > nodeLength - 4)
+            {
+                return false;
+            }
+
+            int candidateCount = 0;
+            for (int offset = 0; offset < 4; offset++)
+            {
+                int childIdx = firstChild + offset;
+                if (context.Nodes[childIdx].SubtreeCount > 0)
+                {
+                    TPlacement.GetChildBounds(
+                        node.CenterX,
+                        node.CenterY,
+                        node.HalfX,
+                        node.HalfY,
+                        offset,
+                        out float cMinX,
+                        out float cMinY,
+                        out float cMaxX,
+                        out float cMaxY);
+                    Aabb2D childBounds = new(cMinX, cMinY, cMaxX, cMaxY);
+                    if (TryIntersectRayAabb(origin, invDirection, bestT, in childBounds, out float childT) &&
+                        (found ? childT < bestT : childT <= bestT))
+                    {
+                        childBuf[candidateCount++] = new NodeCandidate { NodeIndex = childIdx, Metric = childT };
+                    }
+                }
+            }
+
+            if (candidateCount > 0)
+            {
+                if (sp + candidateCount > NodeStackCapacity)
+                {
+                    return false;
+                }
+
+                PushSortedDescending(stack, ref sp, childBuf, candidateCount);
+            }
+        }
+
+        if (found)
+        {
+            foundAny = true;
+            foundHandle = new QuadHandle((uint)bestEntryIdx, bestGeneration, context.Epoch);
+            foundBounds = bestBounds;
+            foundValue = context.Values[bestEntryIdx];
+            foundDistance = bestT;
+        }
+
         return true;
     }
 
