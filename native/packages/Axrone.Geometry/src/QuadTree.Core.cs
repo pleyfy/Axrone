@@ -389,6 +389,40 @@ public partial class QuadTree<TValue, TPlacement, TSplit> : IQuadIndex<TValue>
         }
     }
 
+    public void TrimExcess()
+    {
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            lock (_syncLock)
+            {
+                ThrowIfDisposed();
+                BeginMutation();
+                try
+                {
+                    if (_count == 0)
+                    {
+                        ResetEmptyStorage();
+                        return;
+                    }
+
+                    CompactChunks();
+                    TrimNodeStorage();
+                    TrimEntryStorage();
+                }
+                finally
+                {
+                    EndMutation();
+                }
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
     public void Dispose()
     {
         Dispose(true);
@@ -1104,6 +1138,118 @@ public partial class QuadTree<TValue, TPlacement, TSplit> : IQuadIndex<TValue>
 
     private Aabb2D ReadEntryBounds(in QuadEntryMeta meta) => ReadLaneBounds(meta.ChunkIndex, meta.Lane);
 
+    private void ResetEmptyStorage()
+    {
+        _entryHighWater = 0;
+        _freeEntryHead = -1;
+        _chunkHighWater = 0;
+        _activeChunkCount = 0;
+        _freeChunkHead = -1;
+        _freeNodeBlockHead = -1;
+        QuadNode[] nodes = new QuadNode[4];
+        int[] parents = new int[4];
+        Volatile.Write(ref _nodes, nodes);
+        Volatile.Write(ref _nodeParents, parents);
+        Volatile.Write(ref _chunkBounds, []);
+        Volatile.Write(ref _chunkLanes, []);
+        Volatile.Write(ref _chunkLinks, []);
+        Volatile.Write(ref _entryMeta, []);
+        Volatile.Write(ref _values, []);
+        InitRootNode();
+    }
+
+    private void CompactChunks()
+    {
+        int active = _activeChunkCount;
+        if (_freeChunkHead < 0 && _chunkHighWater == active && _chunkLinks.Length == active)
+        {
+            return;
+        }
+
+        float[] newBounds = active == 0 ? [] : new float[active << ChunkBoundsShift];
+        ulong[] newLanes = active == 0 ? [] : new ulong[active << ChunkLaneShift];
+        ChunkLink[] newLinks = active == 0 ? [] : new ChunkLink[active];
+        int writeCursor = 0;
+
+        for (int nodeIdx = 0; nodeIdx < _nodeHighWater; nodeIdx++)
+        {
+            int oldChunk = _nodes[nodeIdx].HeadChunk;
+            if (oldChunk < 0)
+            {
+                continue;
+            }
+
+            int newHead = -1;
+            int prevNew = -1;
+            while (oldChunk >= 0)
+            {
+                ChunkLink oldLink = _chunkLinks[oldChunk];
+                int newIdx = writeCursor++;
+                Array.Copy(_chunkBounds, oldChunk << ChunkBoundsShift, newBounds, newIdx << ChunkBoundsShift, BoundsFloatsPerChunk);
+                Array.Copy(_chunkLanes, oldChunk << ChunkLaneShift, newLanes, newIdx << ChunkLaneShift, LanesPerChunk);
+                newLinks[newIdx] = new ChunkLink { Next = -1, Count = oldLink.Count };
+
+                int newLaneBase = newIdx << ChunkLaneShift;
+                for (int lane = 0; lane < oldLink.Count; lane++)
+                {
+                    int entryIdx = (int)(uint)newLanes[newLaneBase + lane];
+                    _entryMeta[entryIdx].ChunkIndex = newIdx;
+                }
+
+                if (prevNew < 0)
+                {
+                    newHead = newIdx;
+                }
+                else
+                {
+                    newLinks[prevNew].Next = newIdx;
+                }
+
+                prevNew = newIdx;
+                oldChunk = oldLink.Next;
+            }
+
+            _nodes[nodeIdx].HeadChunk = newHead;
+        }
+
+        Volatile.Write(ref _chunkBounds, newBounds);
+        Volatile.Write(ref _chunkLanes, newLanes);
+        Volatile.Write(ref _chunkLinks, newLinks);
+        _chunkHighWater = writeCursor;
+        _freeChunkHead = -1;
+    }
+
+    private void TrimNodeStorage()
+    {
+        int used = _nodeHighWater;
+        if (used >= _nodes.Length)
+        {
+            return;
+        }
+
+        QuadNode[] nodes = new QuadNode[used];
+        int[] parents = new int[used];
+        Array.Copy(_nodes, nodes, used);
+        Array.Copy(_nodeParents, parents, used);
+        Volatile.Write(ref _nodes, nodes);
+        Volatile.Write(ref _nodeParents, parents);
+    }
+
+    private void TrimEntryStorage()
+    {
+        int used = _entryHighWater;
+        if (used >= _entryMeta.Length)
+        {
+            return;
+        }
+
+        QuadEntryMeta[] meta = new QuadEntryMeta[used];
+        TValue[] values = new TValue[used];
+        Array.Copy(_entryMeta, meta, used);
+        Array.Copy(_values, values, used);
+        Volatile.Write(ref _entryMeta, meta);
+        Volatile.Write(ref _values, values);
+    }
 }
 
 public sealed class QuadTree<TValue> : QuadTree<TValue, TightPlacementPolicy, BalancedSplitPolicy>
