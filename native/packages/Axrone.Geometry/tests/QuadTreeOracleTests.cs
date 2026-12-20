@@ -11,6 +11,39 @@ public class QuadTreeOracleTests
     private const uint Seed = 0x9E3779B9U;
     private static readonly Aabb2D s_root = new(0f, 0f, 1000f, 1000f);
 
+    [Theory]
+    [InlineData(256)]
+    [InlineData(1024)]
+    public void TightPlacement_QueriesMatchBruteForce(int count)
+    {
+        uint state = Seed;
+        QuadTree<int, TightPlacementPolicy, FineSplitPolicy> tree = new(in s_root);
+
+        using (tree)
+        {
+            List<(int Id, Aabb2D Box)> items = [];
+            for (int i = 0; i < count; i++)
+            {
+                Aabb2D box = RandomBox(ref state);
+                items.Add((i, box));
+                tree.Insert(in box, i).IsValid.Should().BeTrue();
+            }
+
+            tree.Count.Should().Be(count);
+
+            for (int q = 0; q < 24; q++)
+            {
+                Aabb2D region = RandomRegion(ref state);
+                VerifyOverlapQuery(tree, items, in region);
+                VerifyContainsQuery(tree, items, in region);
+                VerifyCircleQuery(tree, items, ref state);
+                VerifyNearestQuery(tree, items, ref state);
+                VerifyPointQuery(tree, items, ref state);
+                VerifyRaycastFirst(tree, items, ref state);
+            }
+        }
+    }
+
     private static void VerifyOverlapQuery<TTree>(
         TTree tree,
         List<(int Id, Aabb2D Box)> items,
