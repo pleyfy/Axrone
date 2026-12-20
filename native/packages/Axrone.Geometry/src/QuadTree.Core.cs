@@ -171,6 +171,106 @@ public partial class QuadTree<TValue, TPlacement, TSplit> : IQuadIndex<TValue>
 
     internal int FreeNodeBlockHead => _freeNodeBlockHead;
 
+    public QuadHandle Insert(in Aabb2D bounds, in TValue value)
+    {
+        if (!IsOrderedAndFinite(in bounds))
+        {
+            ThrowHelper.ThrowArgumentOutOfRange(nameof(bounds));
+        }
+
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            lock (_syncLock)
+            {
+                ThrowIfDisposed();
+                if (!_rootBounds.Contains(in bounds))
+                {
+                    ThrowHelper.ThrowArgumentOutOfRange(nameof(bounds));
+                }
+
+                return InsertUnderLock(in bounds, in value);
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    public bool TryInsert(in Aabb2D bounds, in TValue value, out QuadHandle handle)
+    {
+        handle = QuadHandle.Invalid;
+        if (!IsOrderedAndFinite(in bounds))
+        {
+            return false;
+        }
+
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            lock (_syncLock)
+            {
+                ThrowIfDisposed();
+                if (!_rootBounds.Contains(in bounds))
+                {
+                    return false;
+                }
+
+                handle = InsertUnderLock(in bounds, in value);
+                return true;
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    public bool Remove(QuadHandle handle)
+    {
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            lock (_syncLock)
+            {
+                ThrowIfDisposed();
+                if (!TryResolveLiveEntry(in handle, out int entryIdx))
+                {
+                    return false;
+                }
+
+                BeginMutation();
+                try
+                {
+                    int detachedFrom = DetachEntryFromNode(entryIdx);
+                    ref QuadEntryMeta meta = ref _entryMeta[entryIdx];
+                    meta.Generation = unchecked(meta.Generation + 1u);
+                    meta.NodeIndex = _freeEntryHead;
+                    _freeEntryHead = entryIdx;
+                    Volatile.Write(ref _count, _count - 1);
+                    if (TSplit.MergeOnRemove)
+                    {
+                        TryCollapseAncestors(detachedFrom);
+                    }
+                }
+                finally
+                {
+                    EndMutation();
+                }
+
+                return true;
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
     public void Dispose()
     {
         Dispose(true);
