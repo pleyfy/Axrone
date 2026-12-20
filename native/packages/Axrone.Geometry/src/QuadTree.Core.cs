@@ -1,54 +1,14 @@
 namespace Axrone.Geometry;
 
-/// <summary>
-/// Tuning knobs of a quad tree: how many elements a leaf holds before it
-/// splits, how deep the split cascade may go, and how large the node and
-/// element pools open. Guards live in the properties, so an invalid
-/// combination is rejected at assignment rather than at the first insert that
-/// trips over it. Unlike the source sketch, out-of-range values throw instead
-/// of silently falling back to defaults.
-/// </summary>
 public readonly struct QuadTreeConfig
 {
-    /// <summary>Creates the default tuning set.</summary>
     public QuadTreeConfig()
     {
     }
 
-    /// <summary>Elements a leaf holds before it splits; 1 through 256.</summary>
-    public int MaxElementsPerNode
-    {
-        get;
-        init
-        {
-            if (value < 1 || value > 256)
-            {
-                ThrowHelper.ThrowArgumentOutOfRange(nameof(MaxElementsPerNode));
-            }
-
-            field = value;
-        }
-    } = 16;
-
-    /// <summary>Deepest split level; 1 through 32.</summary>
-    public int MaxDepth
-    {
-        get;
-        init
-        {
-            if (value < 1 || value > 32)
-            {
-                ThrowHelper.ThrowArgumentOutOfRange(nameof(MaxDepth));
-            }
-
-            field = value;
-        }
-    } = 16;
-
-    /// <summary>Node pool slots reserved up front; at least 4.</summary>
     public int InitialNodeCapacity
     {
-        get;
+        get => field;
         init
         {
             if (value < 4)
@@ -60,10 +20,9 @@ public readonly struct QuadTreeConfig
         }
     } = 256;
 
-    /// <summary>Element pool slots reserved up front; at least 4.</summary>
     public int InitialElementCapacity
     {
-        get;
+        get => field;
         init
         {
             if (value < 4)
@@ -76,107 +35,72 @@ public readonly struct QuadTreeConfig
     } = 1024;
 }
 
-/// <summary>
-/// One node of a quad tree: the covered bounds, the child-block head or the
-/// element-list head, the fill count, the depth, the leaf flag and the free
-/// link. Children of a split node always occupy four consecutive slots, so a
-/// quadrant selects its child by offset.
-/// </summary>
-[StructLayout(LayoutKind.Explicit, Size = 32)]
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
 internal struct QuadNode
 {
-    /// <summary>Bounds covered by this node.</summary>
-    [FieldOffset(0)]
-    public Aabb2D Bounds;
+    public float CenterX;
 
-    /// <summary>First child slot; invalid while the node is a leaf.</summary>
-    [FieldOffset(16)]
-    public NodeIndex FirstChildIndex;
+    public float CenterY;
 
-    /// <summary>Head of the element list; invalid while the node is internal.</summary>
-    [FieldOffset(20)]
-    public ElementIndex FirstElementHead;
+    public float HalfX;
 
-    /// <summary>Elements linked to this leaf.</summary>
-    [FieldOffset(24)]
-    public ushort ElementCount;
+    public float HalfY;
 
-    /// <summary>Split depth; zero at the root.</summary>
-    [FieldOffset(26)]
-    public byte Depth;
+    public int FirstChildIndex;
 
-    /// <summary>Leaf flag; see <see cref="QuadNodeFlags"/>.</summary>
-    [FieldOffset(27)]
-    public byte Flags;
+    public int HeadChunk;
 
-    /// <summary>Next free slot while pooled.</summary>
-    [FieldOffset(28)]
-    public NodeIndex NextFreeNode;
+    public int ItemCount;
+
+    public int SubtreeCount;
 }
 
-/// <summary>Leaf flag of a quad node.</summary>
-[Flags]
-internal enum QuadNodeFlags : byte
-{
-    /// <summary>No flags set.</summary>
-    None = 0,
-
-    /// <summary>The node is a leaf and carries elements.</summary>
-    IsLeaf = 1 << 0,
-}
-
-/// <summary>
-/// One pooled element: the point, its payload and the next link of the leaf's
-/// intrusive list.
-/// </summary>
-/// <typeparam name="T">Payload type carried alongside the point.</typeparam>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
-internal struct QuadElementEntry<T> where T : unmanaged
+internal struct ChunkLink
 {
-    /// <summary>Stored position.</summary>
-    public Vec2 Position;
+    public int Next;
 
-    /// <summary>Stored payload.</summary>
-    public T Value;
-
-    /// <summary>Next element of the leaf list.</summary>
-    public ElementIndex NextElementIndex;
+    public int Count;
 }
 
-/// <summary>
-/// Seqlock word plus operation and lifecycle counters, each on its own cache
-/// line so optimistic readers never contend with the writer's counters.
-/// Namespace-level because the CLR forbids explicit layout on types nested in
-/// a generic class.
-/// </summary>
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+internal struct QuadEntryMeta
+{
+    public uint Generation;
+
+    public int NodeIndex;
+
+    public int ChunkIndex;
+
+    public int Lane;
+}
+
 [StructLayout(LayoutKind.Explicit, Size = 192)]
 internal struct QuadTreeState
 {
-    /// <summary>Odd while a mutation is in flight.</summary>
     [FieldOffset(0)]
     public long Version;
 
-    /// <summary>Operations currently inside the tree.</summary>
     [FieldOffset(64)]
     public int ActiveCount;
 
-    /// <summary>Lifecycle word; see the tree's private lifecycle states.</summary>
     [FieldOffset(128)]
     public int Lifecycle;
 }
 
-/// <summary>
-/// Point quad tree over fixed root bounds: leaves hold intrusive element
-/// lists and split into four children past the fill threshold, readers run
-/// lock-free behind a sequence lock with a locked retry fallback, and writers
-/// serialize under a gate. Points outside the root bounds are rejected rather
-/// than growing the tree: a quad covers exactly what it was built with.
-/// </summary>
-/// <typeparam name="T">Payload type carried alongside the point.</typeparam>
-public sealed partial class QuadTree<T> : IQuadIndex<T>
-    where T : unmanaged
+public partial class QuadTree<TValue, TPlacement, TSplit> : IQuadIndex<TValue>
+    where TValue : unmanaged
+    where TPlacement : struct, IQuadPlacementPolicy
+    where TSplit : struct, IQuadSubdivisionPolicy
 {
     private const int MaxSpinBeforeLock = 64;
+    private const int LanesPerChunk = 8;
+    private const int BoundsFloatsPerChunk = 32;
+    private const int ChunkBoundsShift = 5;
+    private const int ChunkLaneShift = 3;
+    private const int MaxDepthLimit = 40;
+    private const int MaxChunkCapacity = int.MaxValue >> ChunkBoundsShift;
+    internal const int NodeStackCapacity = 128;
 
     private static class LifecycleState
     {
@@ -186,232 +110,80 @@ public sealed partial class QuadTree<T> : IQuadIndex<T>
 
     private readonly Lock _syncLock = new();
     private readonly Aabb2D _rootBounds;
-    private readonly int _maxElementsPerNode;
-    private readonly int _maxDepth;
 
     private QuadTreeState _state;
     private QuadNode[] _nodes;
-    private QuadElementEntry<T>[] _elements;
-    private uint _nodeCount;
-    private uint _elementCount;
-    private ElementIndex _freeElementHead;
-    private int _totalItems;
+    private int[] _nodeParents;
+    private float[] _chunkBounds;
+    private ulong[] _chunkLanes;
+    private ChunkLink[] _chunkLinks;
+    private QuadEntryMeta[] _entryMeta;
+    private TValue[] _values;
 
-    /// <summary>Creates a tree over <paramref name="rootBounds"/> with the given tuning.</summary>
-    public QuadTree(in Aabb2D rootBounds, in QuadTreeConfig config = default)
+    private ulong _epoch;
+    private int _count;
+    private int _nodeHighWater;
+    private int _freeNodeBlockHead;
+    private int _chunkHighWater;
+    private int _activeChunkCount;
+    private int _freeChunkHead;
+    private int _entryHighWater;
+    private int _freeEntryHead;
+
+    public QuadTree(in Aabb2D rootBounds)
+        : this(in rootBounds, new QuadTreeConfig())
     {
-        if (!rootBounds.IsValid)
-        {
-            ThrowHelper.ThrowInvalidQuadBounds();
-        }
-
-        _rootBounds = rootBounds;
-        _maxElementsPerNode = config.MaxElementsPerNode;
-        _maxDepth = config.MaxDepth;
-        _freeElementHead = ElementIndex.Invalid;
-
-        int initialNodes = Math.Max(config.InitialNodeCapacity, 4);
-        int initialElements = Math.Max(config.InitialElementCapacity, 4);
-
-        _nodes = new QuadNode[initialNodes];
-        _elements = new QuadElementEntry<T>[initialElements];
-
-        _nodes[0] = new QuadNode
-        {
-            Bounds = rootBounds,
-            FirstChildIndex = NodeIndex.Null,
-            FirstElementHead = ElementIndex.Invalid,
-            ElementCount = 0,
-            Depth = 0,
-            Flags = (byte)QuadNodeFlags.IsLeaf,
-            NextFreeNode = NodeIndex.Null,
-        };
-
-        _nodeCount = 1;
-        _elementCount = 0;
-        _totalItems = 0;
-        _state.Version = 0;
-        _state.ActiveCount = 0;
-        _state.Lifecycle = LifecycleState.Active;
     }
 
-    /// <summary>Number of live elements in the tree.</summary>
-    public int Count => Volatile.Read(ref _totalItems);
+    public QuadTree(in Aabb2D rootBounds, in QuadTreeConfig config)
+    {
+        ValidatePolicies();
+        ValidateRootBounds(in rootBounds);
+        _rootBounds = rootBounds;
 
-    /// <summary>Fixed root bounds the tree was built with.</summary>
+        int nodeCapacity = Math.Max(config.InitialNodeCapacity, 4);
+        int elementCapacity = Math.Max(config.InitialElementCapacity, 4);
+        _nodes = new QuadNode[nodeCapacity];
+        _nodeParents = new int[nodeCapacity];
+        _chunkBounds = [];
+        _chunkLanes = [];
+        _chunkLinks = [];
+        _entryMeta = new QuadEntryMeta[elementCapacity];
+        _values = new TValue[elementCapacity];
+        _epoch = 1;
+        _freeNodeBlockHead = -1;
+        _freeChunkHead = -1;
+        _freeEntryHead = -1;
+        InitRootNode();
+    }
+
+    public int Count => Volatile.Read(ref _count);
+
     public Aabb2D Bounds => _rootBounds;
 
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Insert(in Vec2 point, in T value) => TryInsert(in point, in value);
+    public bool IsEmpty => Volatile.Read(ref _count) == 0;
 
-    /// <inheritdoc/>
-    public bool TryInsert(in Vec2 point, in T value)
-    {
-        if (!_rootBounds.Contains(point))
-        {
-            return false;
-        }
+    internal int NodeHighWater => _nodeHighWater;
 
-        EnterOperation();
-        try
-        {
-            lock (_syncLock)
-            {
-                ThrowIfDisposed();
+    internal int EntryHighWater => _entryHighWater;
 
-                BeginMutation();
+    internal int ActiveChunkCount => _activeChunkCount;
 
-                NodeIndex currentIdx = NodeIndex.FromIndex(0);
-                while (true)
-                {
-                    ref QuadNode currNode = ref GetNodeRef(currentIdx);
+    internal int FreeNodeBlockHead => _freeNodeBlockHead;
 
-                    if ((currNode.Flags & (byte)QuadNodeFlags.IsLeaf) != 0)
-                    {
-                        if (currNode.ElementCount < _maxElementsPerNode || currNode.Depth >= _maxDepth)
-                        {
-                            ElementIndex elemIdx = AllocateElement(in point, in value);
-                            currNode = ref GetNodeRef(currentIdx);
-                            GetElementRef(elemIdx).NextElementIndex = currNode.FirstElementHead;
-                            currNode.FirstElementHead = elemIdx;
-                            currNode.ElementCount++;
-                            _totalItems++;
-
-                            EndMutation();
-                            return true;
-                        }
-
-                        SplitNode(currentIdx);
-                        currNode = ref GetNodeRef(currentIdx);
-                    }
-
-                    currentIdx = ChildAt(currNode.FirstChildIndex, GetQuadrant(in currNode.Bounds, in point));
-                }
-            }
-        }
-        finally
-        {
-            ExitOperation();
-        }
-    }
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Remove(in Vec2 point, in T value) => TryRemove(in point, in value);
-
-    /// <inheritdoc/>
-    public bool TryRemove(in Vec2 point, in T value)
-    {
-        if (!_rootBounds.Contains(point))
-        {
-            return false;
-        }
-
-        EnterOperation();
-        try
-        {
-            lock (_syncLock)
-            {
-                ThrowIfDisposed();
-
-                BeginMutation();
-
-                NodeIndex currentIdx = NodeIndex.FromIndex(0);
-                while (true)
-                {
-                    ref QuadNode currNode = ref GetNodeRef(currentIdx);
-
-                    if ((currNode.Flags & (byte)QuadNodeFlags.IsLeaf) != 0)
-                    {
-                        ElementIndex prevElem = ElementIndex.Invalid;
-                        ElementIndex currElem = currNode.FirstElementHead;
-
-                        while (currElem.IsValid)
-                        {
-                            ref QuadElementEntry<T> entry = ref GetElementRef(currElem);
-                            if (entry.Position == point && EqualityComparer<T>.Default.Equals(entry.Value, value))
-                            {
-                                if (!prevElem.IsValid)
-                                {
-                                    currNode.FirstElementHead = entry.NextElementIndex;
-                                }
-                                else
-                                {
-                                    GetElementRef(prevElem).NextElementIndex = entry.NextElementIndex;
-                                }
-
-                                currNode.ElementCount--;
-                                FreeElement(currElem);
-                                _totalItems--;
-
-                                EndMutation();
-                                return true;
-                            }
-
-                            prevElem = currElem;
-                            currElem = entry.NextElementIndex;
-                        }
-
-                        EndMutation();
-                        return false;
-                    }
-
-                    currentIdx = ChildAt(currNode.FirstChildIndex, GetQuadrant(in currNode.Bounds, in point));
-                }
-            }
-        }
-        finally
-        {
-            ExitOperation();
-        }
-    }
-
-    /// <inheritdoc/>
-    public void Clear()
-    {
-        EnterOperation();
-        try
-        {
-            lock (_syncLock)
-            {
-                ThrowIfDisposed();
-
-                BeginMutation();
-
-                _nodes[0] = new QuadNode
-                {
-                    Bounds = _rootBounds,
-                    FirstChildIndex = NodeIndex.Null,
-                    FirstElementHead = ElementIndex.Invalid,
-                    ElementCount = 0,
-                    Depth = 0,
-                    Flags = (byte)QuadNodeFlags.IsLeaf,
-                    NextFreeNode = NodeIndex.Null,
-                };
-
-                _nodeCount = 1;
-                _elementCount = 0;
-                _freeElementHead = ElementIndex.Invalid;
-                _totalItems = 0;
-
-                EndMutation();
-            }
-        }
-        finally
-        {
-            ExitOperation();
-        }
-    }
-
-    /// <inheritdoc/>
-    /// <remarks>
-    /// Waits out live operations (including enumerations) before releasing
-    /// the pools, mirroring the native octree: abandoning an enumerator
-    /// without disposing it blocks here until it is released.
-    /// </remarks>
     public void Dispose()
     {
+        Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    protected virtual void Dispose(bool disposing)
+    {
+        if (!disposing)
+        {
+            return;
+        }
+
         int prior = Interlocked.Exchange(ref _state.Lifecycle, LifecycleState.Disposed);
         if (prior == LifecycleState.Disposed)
         {
@@ -427,210 +199,148 @@ public sealed partial class QuadTree<T> : IQuadIndex<T>
         lock (_syncLock)
         {
             _nodes = [];
-            _elements = [];
-            _nodeCount = 0;
-            _elementCount = 0;
-            _totalItems = 0;
-        }
-
-        GC.SuppressFinalize(this);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal ref readonly QuadNode GetNode(NodeIndex index) => ref _nodes[index.RawValue];
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal ref readonly QuadElementEntry<T> GetElement(ElementIndex index) => ref _elements[index.Value];
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    private ref QuadNode GetNodeRef(NodeIndex index) => ref _nodes[index.RawValue];
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    private ref QuadElementEntry<T> GetElementRef(ElementIndex index) => ref _elements[index.Value];
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    private static Quadrant GetQuadrant(in Aabb2D bounds, in Vec2 point)
-    {
-        Vec2 center = bounds.Center;
-        int quad = (point.Y < center.Y ? 2 : 0) | (point.X >= center.X ? 1 : 0);
-        return (Quadrant)quad;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    private static NodeIndex ChildAt(NodeIndex childBase, Quadrant quadrant) =>
-        NodeIndex.FromRaw(childBase.RawValue + (int)quadrant);
-
-    private void SplitNode(NodeIndex nodeIdx)
-    {
-        NodeIndex childBase = AllocateNodeBlock();
-        ref QuadNode parent = ref GetNodeRef(nodeIdx);
-
-        Aabb2D bounds = parent.Bounds;
-        byte nextDepth = (byte)(parent.Depth + 1);
-
-        Vec2 min = bounds.Min;
-        Vec2 max = bounds.Max;
-        Vec2 center = bounds.Center;
-
-        GetNodeRef(NodeIndex.FromRaw(childBase.RawValue + 0)) = new QuadNode
-        {
-            Bounds = new Aabb2D(min.X, center.Y, center.X, max.Y),
-            Depth = nextDepth,
-            Flags = (byte)QuadNodeFlags.IsLeaf,
-            FirstChildIndex = NodeIndex.Null,
-            FirstElementHead = ElementIndex.Invalid,
-            ElementCount = 0,
-            NextFreeNode = NodeIndex.Null,
-        };
-
-        GetNodeRef(NodeIndex.FromRaw(childBase.RawValue + 1)) = new QuadNode
-        {
-            Bounds = new Aabb2D(center.X, center.Y, max.X, max.Y),
-            Depth = nextDepth,
-            Flags = (byte)QuadNodeFlags.IsLeaf,
-            FirstChildIndex = NodeIndex.Null,
-            FirstElementHead = ElementIndex.Invalid,
-            ElementCount = 0,
-            NextFreeNode = NodeIndex.Null,
-        };
-
-        GetNodeRef(NodeIndex.FromRaw(childBase.RawValue + 2)) = new QuadNode
-        {
-            Bounds = new Aabb2D(min.X, min.Y, center.X, center.Y),
-            Depth = nextDepth,
-            Flags = (byte)QuadNodeFlags.IsLeaf,
-            FirstChildIndex = NodeIndex.Null,
-            FirstElementHead = ElementIndex.Invalid,
-            ElementCount = 0,
-            NextFreeNode = NodeIndex.Null,
-        };
-
-        GetNodeRef(NodeIndex.FromRaw(childBase.RawValue + 3)) = new QuadNode
-        {
-            Bounds = new Aabb2D(center.X, min.Y, max.X, center.Y),
-            Depth = nextDepth,
-            Flags = (byte)QuadNodeFlags.IsLeaf,
-            FirstChildIndex = NodeIndex.Null,
-            FirstElementHead = ElementIndex.Invalid,
-            ElementCount = 0,
-            NextFreeNode = NodeIndex.Null,
-        };
-
-        parent = ref GetNodeRef(nodeIdx);
-        ElementIndex elemIdx = parent.FirstElementHead;
-
-        parent.FirstChildIndex = childBase;
-        parent.Flags &= (byte)~QuadNodeFlags.IsLeaf;
-        parent.FirstElementHead = ElementIndex.Invalid;
-        parent.ElementCount = 0;
-
-        while (elemIdx.IsValid)
-        {
-            ref QuadElementEntry<T> entry = ref GetElementRef(elemIdx);
-            ElementIndex nextElem = entry.NextElementIndex;
-
-            Quadrant quad = GetQuadrant(in bounds, in entry.Position);
-            NodeIndex childIdx = ChildAt(childBase, quad);
-            ref QuadNode child = ref GetNodeRef(childIdx);
-
-            entry.NextElementIndex = child.FirstElementHead;
-            child.FirstElementHead = elemIdx;
-            child.ElementCount++;
-
-            elemIdx = nextElem;
+            _nodeParents = [];
+            _chunkBounds = [];
+            _chunkLanes = [];
+            _chunkLinks = [];
+            _entryMeta = [];
+            _values = [];
+            _nodeHighWater = 0;
+            _entryHighWater = 0;
+            _chunkHighWater = 0;
+            _activeChunkCount = 0;
+            Volatile.Write(ref _count, 0);
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    private ElementIndex AllocateElement(in Vec2 point, in T value)
-    {
-        if (_freeElementHead.IsValid)
-        {
-            ElementIndex idx = _freeElementHead;
-            ref QuadElementEntry<T> recycled = ref GetElementRef(idx);
-            _freeElementHead = recycled.NextElementIndex;
-
-            recycled.Position = point;
-            recycled.Value = value;
-            recycled.NextElementIndex = ElementIndex.Invalid;
-            return idx;
-        }
-
-        if ((uint)_elements.Length <= _elementCount)
-        {
-            int newCap = _elements.Length * 2;
-            QuadElementEntry<T>[] newArr = new QuadElementEntry<T>[newCap];
-            _elements.AsSpan().CopyTo(newArr);
-            Volatile.Write(ref _elements, newArr);
-        }
-
-        ElementIndex newIdx = new(_elementCount++);
-        ref QuadElementEntry<T> fresh = ref GetElementRef(newIdx);
-        fresh.Position = point;
-        fresh.Value = value;
-        fresh.NextElementIndex = ElementIndex.Invalid;
-        return newIdx;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void FreeElement(ElementIndex elemIdx)
-    {
-        ref QuadElementEntry<T> entry = ref GetElementRef(elemIdx);
-        entry.Position = default;
-        entry.Value = default;
-        entry.NextElementIndex = _freeElementHead;
-        _freeElementHead = elemIdx;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    private NodeIndex AllocateNodeBlock()
-    {
-        if ((uint)_nodes.Length < _nodeCount + 4)
-        {
-            int newCap = _nodes.Length * 2;
-            QuadNode[] newArr = new QuadNode[newCap];
-            _nodes.AsSpan().CopyTo(newArr);
-            Volatile.Write(ref _nodes, newArr);
-        }
-
-        NodeIndex baseIdx = NodeIndex.FromIndex((int)_nodeCount);
-        _nodeCount += 4;
-        return baseIdx;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void BeginMutation()
-    {
-        long version = Volatile.Read(ref _state.Version);
-        Volatile.Write(ref _state.Version, version + 1L);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void EndMutation()
-    {
-        long version = Volatile.Read(ref _state.Version);
-        Volatile.Write(ref _state.Version, version + 1L);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void EnterOperation()
     {
         ThrowIfDisposed();
         Interlocked.Increment(ref _state.ActiveCount);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal void ExitOperation()
+    internal void ExitOperation() => Interlocked.Decrement(ref _state.ActiveCount);
+
+    internal void CaptureEnumerationSnapshot(
+        out QuadNode[] nodes,
+        out float[] chunkBounds,
+        out ulong[] chunkLanes,
+        out ChunkLink[] chunkLinks,
+        out TValue[] values,
+        out ulong epoch,
+        out long version)
     {
-        Interlocked.Decrement(ref _state.ActiveCount);
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            version = Volatile.Read(ref _state.Version);
+            nodes = Volatile.Read(ref _nodes);
+            chunkBounds = Volatile.Read(ref _chunkBounds);
+            chunkLanes = Volatile.Read(ref _chunkLanes);
+            chunkLinks = Volatile.Read(ref _chunkLinks);
+            values = Volatile.Read(ref _values);
+            epoch = Volatile.Read(ref _epoch);
+        }
+        catch
+        {
+            ExitOperation();
+            throw;
+        }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void EnsureEnumerationValid(long capturedVersion)
+    {
+        ThrowIfDisposed();
+        if (Volatile.Read(ref _state.Version) != capturedVersion)
+        {
+            ThrowHelper.ThrowInvalidOperation("QuadTree was modified during enumeration.");
+        }
+    }
+
+    private static void ValidatePolicies()
+    {
+        if (TSplit.MaxLeafItems < 1)
+        {
+            ThrowHelper.ThrowInvalidOperation("QuadTree subdivision policy requires MaxLeafItems >= 1.");
+        }
+
+        if (TSplit.MaxDepth < 1 || TSplit.MaxDepth > MaxDepthLimit)
+        {
+            ThrowHelper.ThrowInvalidOperation("QuadTree subdivision policy requires MaxDepth in [1, 40].");
+        }
+
+        if (TSplit.MergeOnRemove && (TSplit.MergeThreshold < 0 || TSplit.MergeThreshold >= TSplit.MaxLeafItems))
+        {
+            ThrowHelper.ThrowInvalidOperation("QuadTree merge threshold must be non-negative and below MaxLeafItems.");
+        }
+    }
+
+    private static void ValidateRootBounds(in Aabb2D rootBounds)
+    {
+        if (!IsOrderedAndFinite(in rootBounds))
+        {
+            ThrowHelper.ThrowInvalidQuadBounds();
+        }
+
+        Vec2 center = rootBounds.Center;
+        Vec2 extents = rootBounds.Extents;
+        if (!(extents.X > 0f && extents.Y > 0f &&
+              float.IsFinite(center.X) && float.IsFinite(center.Y) &&
+              float.IsFinite(extents.X) && float.IsFinite(extents.Y)))
+        {
+            ThrowHelper.ThrowInvalidQuadBounds();
+        }
+    }
+
+    private static bool IsOrderedAndFinite(in Aabb2D bounds) =>
+        bounds.IsValid &&
+        float.IsFinite(bounds.Min.X) && float.IsFinite(bounds.Min.Y) &&
+        float.IsFinite(bounds.Max.X) && float.IsFinite(bounds.Max.Y);
+
+    private void InitRootNode()
+    {
+        Vec2 center = _rootBounds.Center;
+        Vec2 extents = _rootBounds.Extents;
+        _nodes[0] = new QuadNode
+        {
+            CenterX = center.X,
+            CenterY = center.Y,
+            HalfX = extents.X,
+            HalfY = extents.Y,
+            FirstChildIndex = -1,
+            HeadChunk = -1,
+            ItemCount = 0,
+            SubtreeCount = 0,
+        };
+        _nodeParents[0] = -1;
+        _nodeHighWater = 1;
+    }
+
     private void ThrowIfDisposed()
     {
         if (Volatile.Read(ref _state.Lifecycle) == LifecycleState.Disposed)
         {
-            ThrowHelper.ThrowObjectDisposed(nameof(QuadTree<T>));
+            ThrowHelper.ThrowObjectDisposed(nameof(QuadTree<TValue>));
         }
+    }
+
+    private void BeginMutation() => Volatile.Write(ref _state.Version, Volatile.Read(ref _state.Version) + 1L);
+
+    private void EndMutation() => Volatile.Write(ref _state.Version, Volatile.Read(ref _state.Version) + 1L);
+
+}
+
+public sealed class QuadTree<TValue> : QuadTree<TValue, TightPlacementPolicy, BalancedSplitPolicy>
+    where TValue : unmanaged
+{
+    public QuadTree(in Aabb2D rootBounds)
+        : base(in rootBounds)
+    {
+    }
+
+    public QuadTree(in Aabb2D rootBounds, in QuadTreeConfig config)
+        : base(in rootBounds, in config)
+    {
     }
 }
