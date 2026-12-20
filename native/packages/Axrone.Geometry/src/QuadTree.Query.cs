@@ -173,6 +173,40 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         }
     }
 
+    public NearestQueryResult<TValue> FindNearest(in Vec2 target)
+    {
+        if (!float.IsFinite(target.X) || !float.IsFinite(target.Y))
+        {
+            ThrowHelper.ThrowArgumentOutOfRange(nameof(target));
+        }
+
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            return FindNearestCore(in target);
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    public bool FindNearest(in Vec2 target, out QuadHit<TValue> hit, out float distanceSquared)
+    {
+        NearestQueryResult<TValue> result = FindNearest(in target);
+        if (result.IsFound)
+        {
+            hit = new QuadHit<TValue>(result.Handle, result.Bounds, result.Value);
+            distanceSquared = result.DistanceSquared;
+            return true;
+        }
+
+        hit = default;
+        distanceSquared = float.PositiveInfinity;
+        return false;
+    }
+
     public int CountOverlaps(in Aabb2D region)
     {
         CountingVisitor visitor = default;
@@ -914,4 +948,227 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         return true;
     }
 
+    private NearestQueryResult<TValue> FindNearestCore(in Vec2 target)
+    {
+        if (Volatile.Read(ref _count) == 0)
+        {
+            return NearestQueryResult<TValue>.None();
+        }
+
+        int spinCount = 0;
+        while (true)
+        {
+            long version = Volatile.Read(ref _state.Version);
+            if ((version & 1L) == 0L)
+            {
+                QueryContext context = new(this);
+                if (ExecuteNearest(ref context, in target, out NearestQueryResult<TValue> result) &&
+                    version == Volatile.Read(ref _state.Version))
+                {
+                    return result;
+                }
+            }
+
+            AdaptiveSpinBackoff.Advance(ref spinCount);
+            if (spinCount > MaxSpinBeforeLock)
+            {
+                lock (_syncLock)
+                {
+                    ThrowIfDisposed();
+                    QueryContext context = new(this);
+                    if (!ExecuteNearest(ref context, in target, out NearestQueryResult<TValue> result))
+                    {
+                        ThrowHelper.ThrowInvalidOperation("QuadTree storage was inconsistent while locked.");
+                    }
+
+                    return result;
+                }
+            }
+        }
+    }
+
+    private bool ExecuteNearest(ref QueryContext context, in Vec2 target, out NearestQueryResult<TValue> result)
+    {
+        result = NearestQueryResult<TValue>.None();
+        float px = target.X;
+        float py = target.Y;
+        float bestDistSq = float.PositiveInfinity;
+        bool found = false;
+        int bestEntryIdx = -1;
+        uint bestGeneration = 0;
+        Aabb2D bestBounds = default;
+
+        Span<NodeCandidate> stack = stackalloc NodeCandidate[NodeStackCapacity];
+        Span<NodeCandidate> childBuf = stackalloc NodeCandidate[4];
+        int sp = 0;
+        stack[sp++] = new NodeCandidate { NodeIndex = 0, Metric = 0f };
+        int nodeLength = context.Nodes.Length;
+
+        bool use256 = Vector256.IsHardwareAccelerated;
+        bool use128 = !use256 && Vector128.IsHardwareAccelerated;
+        Vector256<float> q256Px = default;
+        Vector256<float> q256Py = default;
+        Vector256<float> q256Best = default;
+        Vector128<float> q128Px = default;
+        Vector128<float> q128Py = default;
+        Vector128<float> q128Best = default;
+        if (use256)
+        {
+            q256Px = Vector256.Create(px);
+            q256Py = Vector256.Create(py);
+            q256Best = Vector256.Create(bestDistSq);
+        }
+        else if (use128)
+        {
+            q128Px = Vector128.Create(px);
+            q128Py = Vector128.Create(py);
+            q128Best = Vector128.Create(bestDistSq);
+        }
+
+        while (sp > 0)
+        {
+            NodeCandidate current = stack[--sp];
+            if (found ? current.Metric >= bestDistSq : current.Metric > bestDistSq)
+            {
+                continue;
+            }
+
+            int nodeIdx = current.NodeIndex;
+            if ((uint)nodeIdx >= (uint)nodeLength || --context.Budget < 0)
+            {
+                return false;
+            }
+
+            QuadNode node = context.Nodes[nodeIdx];
+            int chunkIdx = node.HeadChunk;
+            while (chunkIdx >= 0)
+            {
+                if (--context.Budget < 0 || (uint)chunkIdx >= (uint)context.MaxChunk)
+                {
+                    return false;
+                }
+
+                ChunkLink link = context.ChunkLinks[chunkIdx];
+                int count = link.Count;
+                if ((uint)(count - 1) >= (uint)LanesPerChunk)
+                {
+                    return false;
+                }
+
+                int boundsBase = chunkIdx << ChunkBoundsShift;
+                uint mask = use256
+                    ? ComputeDistanceMask256(context.ChunkBounds, boundsBase, count, q256Px, q256Py, q256Best)
+                    : use128
+                        ? ComputeDistanceMask128(context.ChunkBounds, boundsBase, count, q128Px, q128Py, q128Best)
+                        : ComputeDistanceMaskScalar(context.ChunkBounds, boundsBase, count, px, py, bestDistSq);
+
+                if (mask != 0)
+                {
+                    int laneBase = chunkIdx << ChunkLaneShift;
+                    do
+                    {
+                        int lane = BitOperations.TrailingZeroCount(mask);
+                        mask &= mask - 1u;
+                        float minX = context.ChunkBounds[boundsBase + lane];
+                        float minY = context.ChunkBounds[boundsBase + 8 + lane];
+                        float maxX = context.ChunkBounds[boundsBase + 16 + lane];
+                        float maxY = context.ChunkBounds[boundsBase + 24 + lane];
+                        float d = PointToAabbDistanceSq(px, py, minX, minY, maxX, maxY);
+                        if (!found || d < bestDistSq)
+                        {
+                            ulong packed = context.ChunkLanes[laneBase + lane];
+                            int entryIdx = (int)(uint)packed;
+                            if ((uint)entryIdx >= (uint)context.MaxEntry)
+                            {
+                                return false;
+                            }
+
+                            found = true;
+                            bestDistSq = d;
+                            bestEntryIdx = entryIdx;
+                            bestGeneration = (uint)(packed >> 32);
+                            bestBounds = new Aabb2D(minX, minY, maxX, maxY);
+                            if (d == 0f)
+                            {
+                                result = NearestQueryResult<TValue>.Success(
+                                    new QuadHandle((uint)entryIdx, bestGeneration, context.Epoch),
+                                    in bestBounds,
+                                    in context.Values[entryIdx],
+                                    0f);
+                                return true;
+                            }
+
+                            if (use256)
+                            {
+                                q256Best = Vector256.Create(bestDistSq);
+                            }
+                            else if (use128)
+                            {
+                                q128Best = Vector128.Create(bestDistSq);
+                            }
+                        }
+                    }
+                    while (mask != 0);
+                }
+
+                chunkIdx = link.Next;
+            }
+
+            int firstChild = node.FirstChildIndex;
+            if (firstChild < 0)
+            {
+                continue;
+            }
+
+            if (firstChild > nodeLength - 4)
+            {
+                return false;
+            }
+
+            int candidateCount = 0;
+            for (int offset = 0; offset < 4; offset++)
+            {
+                int childIdx = firstChild + offset;
+                if (context.Nodes[childIdx].SubtreeCount > 0)
+                {
+                    TPlacement.GetChildBounds(
+                        node.CenterX,
+                        node.CenterY,
+                        node.HalfX,
+                        node.HalfY,
+                        offset,
+                        out float cMinX,
+                        out float cMinY,
+                        out float cMaxX,
+                        out float cMaxY);
+                    float d = PointToAabbDistanceSq(px, py, cMinX, cMinY, cMaxX, cMaxY);
+                    if (found ? d < bestDistSq : d <= bestDistSq)
+                    {
+                        childBuf[candidateCount++] = new NodeCandidate { NodeIndex = childIdx, Metric = d };
+                    }
+                }
+            }
+
+            if (candidateCount > 0)
+            {
+                if (sp + candidateCount > NodeStackCapacity)
+                {
+                    return false;
+                }
+
+                PushSortedDescending(stack, ref sp, childBuf, candidateCount);
+            }
+        }
+
+        if (found)
+        {
+            result = NearestQueryResult<TValue>.Success(
+                new QuadHandle((uint)bestEntryIdx, bestGeneration, context.Epoch),
+                in bestBounds,
+                in context.Values[bestEntryIdx],
+                bestDistSq);
+        }
+
+        return true;
+    }
 }
