@@ -271,6 +271,45 @@ public partial class QuadTree<TValue, TPlacement, TSplit> : IQuadIndex<TValue>
         }
     }
 
+    public bool Update(QuadHandle handle, in Aabb2D newBounds) =>
+        UpdateCore(in handle, in newBounds, hasValue: false, default);
+
+    public bool Update(QuadHandle handle, in Aabb2D newBounds, in TValue newValue) =>
+        UpdateCore(in handle, in newBounds, hasValue: true, in newValue);
+
+    public bool TryUpdateValue(QuadHandle handle, in TValue value)
+    {
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            lock (_syncLock)
+            {
+                ThrowIfDisposed();
+                if (!TryResolveLiveEntry(in handle, out int entryIdx))
+                {
+                    return false;
+                }
+
+                BeginMutation();
+                try
+                {
+                    _values[entryIdx] = value;
+                }
+                finally
+                {
+                    EndMutation();
+                }
+
+                return true;
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
     public void Dispose()
     {
         Dispose(true);
@@ -452,6 +491,82 @@ public partial class QuadTree<TValue, TPlacement, TSplit> : IQuadIndex<TValue>
         finally
         {
             EndMutation();
+        }
+    }
+
+    private bool UpdateCore(in QuadHandle handle, in Aabb2D newBounds, bool hasValue, in TValue newValue)
+    {
+        if (!IsOrderedAndFinite(in newBounds))
+        {
+            ThrowHelper.ThrowArgumentOutOfRange(nameof(newBounds));
+        }
+
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            lock (_syncLock)
+            {
+                ThrowIfDisposed();
+                if (!_rootBounds.Contains(in newBounds))
+                {
+                    return false;
+                }
+
+                if (!TryResolveLiveEntry(in handle, out int entryIdx))
+                {
+                    return false;
+                }
+
+                ref QuadEntryMeta meta = ref _entryMeta[entryIdx];
+                int oldNodeIdx = meta.NodeIndex;
+                uint generation = meta.Generation;
+                QuadNode node = _nodes[oldNodeIdx];
+                bool stayInNode;
+                if (oldNodeIdx == 0)
+                {
+                    stayInNode = node.FirstChildIndex < 0 ||
+                                 TPlacement.SelectChild(node.CenterX, node.CenterY, node.HalfX, node.HalfY, in newBounds) < 0;
+                }
+                else
+                {
+                    stayInNode = TPlacement.FitsInNode(node.CenterX, node.CenterY, node.HalfX, node.HalfY, in newBounds) &&
+                                 (node.FirstChildIndex < 0 ||
+                                  TPlacement.SelectChild(node.CenterX, node.CenterY, node.HalfX, node.HalfY, in newBounds) < 0);
+                }
+
+                BeginMutation();
+                try
+                {
+                    if (hasValue)
+                    {
+                        _values[entryIdx] = newValue;
+                    }
+
+                    if (stayInNode)
+                    {
+                        WriteLaneBounds(_entryMeta[entryIdx].ChunkIndex, _entryMeta[entryIdx].Lane, in newBounds);
+                        return true;
+                    }
+
+                    int detachedFrom = DetachEntryFromNode(entryIdx);
+                    int newNodeIdx = InsertEntryIntoTree(entryIdx, generation, in newBounds);
+                    if (TSplit.MergeOnRemove && newNodeIdx != detachedFrom)
+                    {
+                        TryCollapseAncestors(detachedFrom);
+                    }
+
+                    return true;
+                }
+                finally
+                {
+                    EndMutation();
+                }
+            }
+        }
+        finally
+        {
+            ExitOperation();
         }
     }
 
