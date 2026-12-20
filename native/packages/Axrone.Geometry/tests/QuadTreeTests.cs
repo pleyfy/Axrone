@@ -110,6 +110,109 @@ public class QuadTreeTests
         tree.NodeHighWater.Should().BeGreaterThan(1);
     }
 
+    [Fact]
+    public void QueryContains_ReturnsOnlyFullyContainedItems()
+    {
+        using QuadTree<int> tree = CreateTree();
+        Aabb2D inside = Box(1f, 1f, 2f, 2f);
+        Aabb2D touching = Box(3f, 3f, 2f, 2f);
+        Aabb2D straddling = Box(4f, 4f, 4f, 4f);
+
+        tree.Insert(in inside, 1);
+        tree.Insert(in touching, 2);
+        tree.Insert(in straddling, 3);
+
+        Aabb2D query = new(0f, 0f, 5f, 5f);
+        Span<int> buffer = stackalloc int[8];
+        SpanBufferVisitor<int> visitor = new(buffer);
+        int matched = tree.QueryContains(in query, ref visitor);
+
+        matched.Should().Be(2);
+        buffer[..visitor.Count].ToArray().OrderBy(v => v).Should().Equal(1, 2);
+    }
+
+    [Fact]
+    public void FindNearest_ReturnsClosestItem()
+    {
+        using QuadTree<int> tree = CreateTree();
+        tree.Insert(Box(1f, 1f, 1f, 1f), 10);
+        tree.Insert(Box(5f, 5f, 1f, 1f), 20);
+        tree.Insert(Box(10f, 10f, 1f, 1f), 30);
+
+        NearestQueryResult<int> result = tree.FindNearest(new Vec2(1.5f, 0.5f));
+
+        result.IsFound.Should().BeTrue();
+        result.Value.Should().Be(10);
+        result.DistanceSquared.Should().BeApproximately(0.25f, 1e-5f);
+        result.Handle.IsValid.Should().BeTrue();
+        result.Bounds.Should().Be(Box(1f, 1f, 1f, 1f));
+
+        tree.FindNearest(new Vec2(1.5f, 0.5f), out QuadHit<int> hit, out float distanceSquared).Should().BeTrue();
+        hit.Value.Should().Be(10);
+        distanceSquared.Should().BeApproximately(0.25f, 1e-5f);
+    }
+
+    [Fact]
+    public void FindNearest_TargetInsideBox_ReportsZeroDistance()
+    {
+        using QuadTree<int> tree = CreateTree();
+        tree.Insert(Box(1f, 1f, 2f, 2f), 10);
+        tree.Insert(Box(5f, 5f, 1f, 1f), 20);
+
+        NearestQueryResult<int> result = tree.FindNearest(new Vec2(1.5f, 1.5f));
+
+        result.IsFound.Should().BeTrue();
+        result.Value.Should().Be(10);
+        result.DistanceSquared.Should().Be(0f);
+    }
+
+    [Fact]
+    public void FindNearest_EmptyTree_ReportsEmpty()
+    {
+        using QuadTree<int> tree = CreateTree();
+
+        NearestQueryResult<int> result = tree.FindNearest(new Vec2(8f, 8f));
+
+        result.IsFound.Should().BeFalse();
+        result.Kind.Should().Be(NearestResultKind.Empty);
+        tree.FindNearest(new Vec2(8f, 8f), out _, out float distanceSquared).Should().BeFalse();
+        distanceSquared.Should().Be(float.PositiveInfinity);
+    }
+
+    [Fact]
+    public void QueryPoint_ReportsBoxesContainingPoint()
+    {
+        using QuadTree<int> tree = CreateTree();
+        tree.Insert(Box(1f, 1f, 2f, 2f), 1);
+        tree.Insert(Box(5f, 5f, 2f, 2f), 2);
+        tree.Insert(new Aabb2D(2f, 2f, 2f, 2f), 3);
+
+        Span<int> buffer = stackalloc int[8];
+        SpanBufferVisitor<int> visitor = new(buffer);
+        int matched = tree.QueryPoint(2f, 2f, ref visitor);
+
+        matched.Should().Be(2);
+        buffer[..visitor.Count].ToArray().OrderBy(v => v).Should().Equal(1, 3);
+    }
+
+    [Fact]
+    public void CountOverlaps_AnyOverlap_CollectOverlaps_Agree()
+    {
+        using QuadTree<int> tree = CreateTree();
+        tree.Insert(Box(1f, 1f, 1f, 1f), 1);
+        tree.Insert(Box(2f, 2f, 1f, 1f), 2);
+        tree.Insert(Box(14f, 14f, 1f, 1f), 3);
+
+        Aabb2D region = Box(0f, 0f, 5f, 5f);
+        tree.CountOverlaps(in region).Should().Be(2);
+        tree.AnyOverlap(in region).Should().BeTrue();
+        tree.AnyOverlap(Box(8f, 8f, 1f, 1f)).Should().BeFalse();
+
+        Span<QuadHandle> handles = stackalloc QuadHandle[8];
+        int collected = tree.CollectOverlaps(in region, handles);
+        collected.Should().Be(2);
+    }
+
     private ref struct RayCollector : IQuadRayVisitor<int>
     {
         private readonly Span<int> _values;
