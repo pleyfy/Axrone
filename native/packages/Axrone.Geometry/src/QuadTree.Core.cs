@@ -329,6 +329,32 @@ public partial class QuadTree<TValue, TPlacement, TSplit> : IQuadIndex<TValue>
 
     private void EndMutation() => Volatile.Write(ref _state.Version, Volatile.Read(ref _state.Version) + 1L);
 
+    private QuadHandle InsertUnderLock(in Aabb2D bounds, in TValue value)
+    {
+        BeginMutation();
+        try
+        {
+            int entryIdx = AllocateEntrySlot(out uint generation);
+            try
+            {
+                _ = InsertEntryIntoTree(entryIdx, generation, in bounds);
+            }
+            catch
+            {
+                RollbackEntrySlot(entryIdx);
+                throw;
+            }
+
+            _values[entryIdx] = value;
+            Volatile.Write(ref _count, _count + 1);
+            return new QuadHandle((uint)entryIdx, generation, _epoch);
+        }
+        finally
+        {
+            EndMutation();
+        }
+    }
+
     private bool TryResolveLiveEntry(in QuadHandle handle, out int entryIdx)
     {
         if (handle.Epoch != _epoch || handle.Index >= (uint)_entryHighWater)
@@ -466,6 +492,125 @@ public partial class QuadTree<TValue, TPlacement, TSplit> : IQuadIndex<TValue>
         Volatile.Write(ref _chunkBounds, bounds);
         Volatile.Write(ref _chunkLanes, lanes);
         Volatile.Write(ref _chunkLinks, links);
+    }
+
+    private int InsertEntryIntoTree(int entryIdx, uint generation, in Aabb2D bounds)
+    {
+        int nodeIdx = 0;
+        int depth = 0;
+
+        if (_rootBounds.Contains(in bounds))
+        {
+            while (true)
+            {
+                QuadNode node = _nodes[nodeIdx];
+                if (node.FirstChildIndex < 0)
+                {
+                    if (node.ItemCount >= TSplit.MaxLeafItems &&
+                        depth < TSplit.MaxDepth &&
+                        node.HalfX * 0.5f > 0f &&
+                        node.HalfY * 0.5f > 0f)
+                    {
+                        SplitNode(nodeIdx);
+                        node = _nodes[nodeIdx];
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+
+                int childOffset = TPlacement.SelectChild(node.CenterX, node.CenterY, node.HalfX, node.HalfY, in bounds);
+                if (childOffset < 0)
+                {
+                    break;
+                }
+
+                nodeIdx = node.FirstChildIndex + childOffset;
+                depth++;
+            }
+        }
+
+        InsertIntoNodeChunk(nodeIdx, entryIdx, generation, in bounds);
+        _nodes[nodeIdx].ItemCount++;
+        for (int cur = nodeIdx; cur >= 0; cur = _nodeParents[cur])
+        {
+            _nodes[cur].SubtreeCount++;
+        }
+
+        return nodeIdx;
+    }
+
+    private void SplitNode(int nodeIdx)
+    {
+        EnsureNodeCapacity(_nodeHighWater + 4);
+        int firstChild = AllocateNodeBlock();
+
+        QuadNode parent = _nodes[nodeIdx];
+        float cx = parent.CenterX;
+        float cy = parent.CenterY;
+        float hx = parent.HalfX;
+        float hy = parent.HalfY;
+        float chx = hx * 0.5f;
+        float chy = hy * 0.5f;
+        int oldHeadChunk = parent.HeadChunk;
+
+        for (int offset = 0; offset < 4; offset++)
+        {
+            int childIdx = firstChild + offset;
+            ref QuadNode child = ref _nodes[childIdx];
+            child.FirstChildIndex = -1;
+            child.HeadChunk = -1;
+            child.CenterX = (offset & 1) != 0 ? cx + chx : cx - chx;
+            child.CenterY = (offset & 2) != 0 ? cy + chy : cy - chy;
+            child.HalfX = chx;
+            child.HalfY = chy;
+            child.ItemCount = 0;
+            child.SubtreeCount = 0;
+            _nodeParents[childIdx] = nodeIdx;
+        }
+
+        ref QuadNode parentRef = ref _nodes[nodeIdx];
+        parentRef.HeadChunk = -1;
+        parentRef.ItemCount = 0;
+        Volatile.Write(ref parentRef.FirstChildIndex, firstChild);
+
+        Span<float> copyBounds = stackalloc float[BoundsFloatsPerChunk];
+        Span<ulong> copyLanes = stackalloc ulong[LanesPerChunk];
+        int chunkIdx = oldHeadChunk;
+        while (chunkIdx >= 0)
+        {
+            ChunkLink oldLink = _chunkLinks[chunkIdx];
+            int count = oldLink.Count;
+            int oldBoundsBase = chunkIdx << ChunkBoundsShift;
+            _chunkBounds.AsSpan(oldBoundsBase, BoundsFloatsPerChunk).CopyTo(copyBounds);
+            int oldLaneBase = chunkIdx << ChunkLaneShift;
+            _chunkLanes.AsSpan(oldLaneBase, LanesPerChunk).CopyTo(copyLanes);
+            ReleaseChunk(chunkIdx);
+
+            for (int lane = 0; lane < count; lane++)
+            {
+                Aabb2D itemBounds = new(
+                    copyBounds[lane],
+                    copyBounds[8 + lane],
+                    copyBounds[16 + lane],
+                    copyBounds[24 + lane]);
+                ulong packed = copyLanes[lane];
+                int entryIdx = (int)(uint)packed;
+                uint generation = (uint)(packed >> 32);
+                int childOffset = TPlacement.SelectChild(cx, cy, hx, hy, in itemBounds);
+                int targetIdx = childOffset >= 0 ? firstChild + childOffset : nodeIdx;
+                InsertIntoNodeChunk(targetIdx, entryIdx, generation, in itemBounds);
+                ref QuadNode target = ref _nodes[targetIdx];
+                target.ItemCount++;
+                if (targetIdx != nodeIdx)
+                {
+                    target.SubtreeCount++;
+                }
+            }
+
+            chunkIdx = oldLink.Next;
+        }
     }
 
     private int AllocateNodeBlock()
