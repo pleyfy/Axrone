@@ -206,3 +206,47 @@ public readonly struct LoosePlacementPolicy : IQuadPlacementPolicy
                item.Min.Y >= nodeCy - lhy && item.Max.Y <= nodeCy + lhy;
     }
 }
+
+public interface IQuadSubdivisionPolicy
+{
+    static abstract int MaxLeafItems { get; }
+
+    static abstract int MaxDepth { get; }
+
+    static abstract bool MergeOnRemove { get; }
+
+    static abstract int MergeThreshold { get; }
+}
+
+public readonly struct BalancedSplitPolicy : IQuadSubdivisionPolicy
+{
+    public static int MaxLeafItems => 8;
+
+    public static int MaxDepth => 12;
+
+    public static bool MergeOnRemove => true;
+
+    public static int MergeThreshold => 4;
+}
+
+public readonly struct FineSplitPolicy : IQuadSubdivisionPolicy
+{
+    public static int MaxLeafItems => 4;
+
+    public static int MaxDepth => 16;
+
+    public static bool MergeOnRemove => true;
+
+    public static int MergeThreshold => 2;
+}
+
+public readonly struct StaticSplitPolicy : IQuadSubdivisionPolicy
+{
+    public static int MaxLeafItems => 16;
+
+    public static int MaxDepth => 10;
+
+    public static bool MergeOnRemove => false;
+
+    public static int MergeThreshold => 0;
+}
