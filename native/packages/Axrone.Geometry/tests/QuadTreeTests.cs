@@ -559,6 +559,50 @@ public class QuadTreeTests
     }
 
     [Fact]
+    public void QueryCircle_ReportsBoxesWithinRadius()
+    {
+        using QuadTree<int> tree = CreateTree();
+        tree.Insert(Box(0f, 0f, 1f, 1f), 1);
+        tree.Insert(Box(7f, 7f, 2f, 2f), 2);
+        tree.Insert(Box(12f, 8f, 1f, 1f), 3);
+
+        Span<int> buffer = stackalloc int[8];
+        SpanBufferVisitor<int> visitor = new(buffer);
+        int matched = tree.QueryCircle(8f, 8f, 4f, ref visitor);
+
+        matched.Should().Be(2);
+        buffer[..visitor.Count].ToArray().OrderBy(v => v).Should().Equal(2, 3);
+    }
+
+    [Fact]
+    public void Raycast_ReportsHits_AndFirstReturnsClosest()
+    {
+        using QuadTree<int> tree = CreateTree();
+        QuadHandle near = tree.Insert(Box(2f, 3f, 1f, 1f), 1);
+        tree.Insert(Box(10f, 3f, 1f, 1f), 2);
+        tree.Insert(Box(2f, 10f, 1f, 1f), 3);
+
+        Ray2D ray = new(new Vec2(0f, 3.5f), new Vec2(1f, 0f));
+        Span<int> values = stackalloc int[4];
+        Span<float> distances = stackalloc float[4];
+        RayCollector collector = new(values, distances);
+        int matched = tree.QueryRaycast(in ray, 100f, ref collector);
+
+        matched.Should().Be(2);
+        collector.Count.Should().Be(2);
+        values[..collector.Count].ToArray().OrderBy(v => v).Should().Equal(1, 2);
+        distances[..collector.Count].ToArray().OrderBy(v => v).Should().Equal(2f, 10f);
+
+        tree.TryRaycastFirst(in ray, 100f, out QuadHandle handle, out Aabb2D bounds, out int value, out float tHit).Should().BeTrue();
+        handle.Should().Be(near);
+        value.Should().Be(1);
+        tHit.Should().BeApproximately(2f, 1e-4f);
+        bounds.Should().Be(Box(2f, 3f, 1f, 1f));
+
+        tree.TryRaycastFirst(in ray, 1f, out _, out _, out _, out _).Should().BeFalse();
+    }
+
+    [Fact]
     public void CountOverlaps_AnyOverlap_CollectOverlaps_Agree()
     {
         using QuadTree<int> tree = CreateTree();
