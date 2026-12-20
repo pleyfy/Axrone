@@ -44,6 +44,32 @@ public class QuadTreeOracleTests
         }
     }
 
+    [Fact]
+    public void LoosePlacement_QueriesMatchBruteForce()
+    {
+        uint state = Seed ^ 0x5A5A5A5AU;
+        QuadTree<int, LoosePlacementPolicy, BalancedSplitPolicy> tree = new(in s_root);
+
+        using (tree)
+        {
+            List<(int Id, Aabb2D Box)> items = [];
+            for (int i = 0; i < 512; i++)
+            {
+                Aabb2D box = RandomBox(ref state);
+                items.Add((i, box));
+                tree.Insert(in box, i).IsValid.Should().BeTrue();
+            }
+
+            for (int q = 0; q < 16; q++)
+            {
+                Aabb2D region = RandomRegion(ref state);
+                VerifyOverlapQuery(tree, items, in region);
+                VerifyContainsQuery(tree, items, in region);
+                VerifyNearestQuery(tree, items, ref state);
+            }
+        }
+    }
+
     private static void VerifyOverlapQuery<TTree>(
         TTree tree,
         List<(int Id, Aabb2D Box)> items,
