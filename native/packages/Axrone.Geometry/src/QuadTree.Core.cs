@@ -329,6 +329,170 @@ public partial class QuadTree<TValue, TPlacement, TSplit> : IQuadIndex<TValue>
 
     private void EndMutation() => Volatile.Write(ref _state.Version, Volatile.Read(ref _state.Version) + 1L);
 
+    private bool TryResolveLiveEntry(in QuadHandle handle, out int entryIdx)
+    {
+        if (handle.Epoch != _epoch || handle.Index >= (uint)_entryHighWater)
+        {
+            entryIdx = -1;
+            return false;
+        }
+
+        int idx = (int)handle.Index;
+        uint slotGeneration = _entryMeta[idx].Generation;
+        if (slotGeneration != handle.Generation || (slotGeneration & 1u) == 0u)
+        {
+            entryIdx = -1;
+            return false;
+        }
+
+        entryIdx = idx;
+        return true;
+    }
+
+    private int AllocateEntrySlot(out uint generation)
+    {
+        int freeHead = _freeEntryHead;
+        if (freeHead >= 0)
+        {
+            ref QuadEntryMeta meta = ref _entryMeta[freeHead];
+            _freeEntryHead = meta.NodeIndex;
+            uint nextGeneration = unchecked(meta.Generation + 1u);
+            meta.Generation = nextGeneration;
+            generation = nextGeneration;
+            return freeHead;
+        }
+
+        int required = _entryHighWater + 1;
+        if (required < 0)
+        {
+            ThrowHelper.ThrowInvalidOperation("QuadTree entry capacity overflowed.");
+        }
+
+        EnsureEntryCapacity(required);
+        int idx = _entryHighWater++;
+        _entryMeta[idx].Generation = 1u;
+        generation = 1u;
+        return idx;
+    }
+
+    private void RollbackEntrySlot(int entryIdx)
+    {
+        ref QuadEntryMeta meta = ref _entryMeta[entryIdx];
+        meta.Generation = unchecked(meta.Generation + 1u);
+        meta.NodeIndex = _freeEntryHead;
+        _freeEntryHead = entryIdx;
+    }
+
+    private void EnsureEntryCapacity(int required)
+    {
+        if (required <= _entryMeta.Length)
+        {
+            return;
+        }
+
+        long grown = _entryMeta.Length == 0 ? 16L : (long)_entryMeta.Length * 2L;
+        if (grown < required)
+        {
+            grown = required;
+        }
+
+        if (grown > int.MaxValue)
+        {
+            ThrowHelper.ThrowInvalidOperation("QuadTree entry capacity overflowed.");
+        }
+
+        int newCapacity = (int)grown;
+        QuadEntryMeta[] meta = new QuadEntryMeta[newCapacity];
+        TValue[] values = new TValue[newCapacity];
+        Array.Copy(_entryMeta, meta, _entryHighWater);
+        Array.Copy(_values, values, _entryHighWater);
+        Volatile.Write(ref _entryMeta, meta);
+        Volatile.Write(ref _values, values);
+    }
+
+    private void EnsureNodeCapacity(int required)
+    {
+        if (required <= _nodes.Length)
+        {
+            return;
+        }
+
+        long grown = _nodes.Length == 0 ? 16L : (long)_nodes.Length * 2L;
+        if (grown < required)
+        {
+            grown = required;
+        }
+
+        if (grown > int.MaxValue)
+        {
+            ThrowHelper.ThrowInvalidOperation("QuadTree node capacity overflowed.");
+        }
+
+        int newCapacity = (int)grown;
+        QuadNode[] nodes = new QuadNode[newCapacity];
+        int[] parents = new int[newCapacity];
+        Array.Copy(_nodes, nodes, _nodeHighWater);
+        Array.Copy(_nodeParents, parents, _nodeHighWater);
+        Volatile.Write(ref _nodes, nodes);
+        Volatile.Write(ref _nodeParents, parents);
+    }
+
+    private void EnsureChunkCapacity(int required)
+    {
+        if (required <= _chunkLinks.Length)
+        {
+            return;
+        }
+
+        long grown = _chunkLinks.Length == 0 ? 16L : (long)_chunkLinks.Length * 2L;
+        if (grown < required)
+        {
+            grown = required;
+        }
+
+        if (grown > MaxChunkCapacity)
+        {
+            ThrowHelper.ThrowInvalidOperation("QuadTree chunk capacity overflowed.");
+        }
+
+        int newCapacity = (int)grown;
+        float[] bounds = new float[newCapacity << ChunkBoundsShift];
+        ulong[] lanes = new ulong[newCapacity << ChunkLaneShift];
+        ChunkLink[] links = new ChunkLink[newCapacity];
+        int used = _chunkHighWater;
+        Array.Copy(_chunkBounds, bounds, used << ChunkBoundsShift);
+        Array.Copy(_chunkLanes, lanes, used << ChunkLaneShift);
+        Array.Copy(_chunkLinks, links, used);
+        Volatile.Write(ref _chunkBounds, bounds);
+        Volatile.Write(ref _chunkLanes, lanes);
+        Volatile.Write(ref _chunkLinks, links);
+    }
+
+    private void SetEntryLocation(int entryIdx, int nodeIdx, int chunkIdx, int lane)
+    {
+        ref QuadEntryMeta meta = ref _entryMeta[entryIdx];
+        meta.NodeIndex = nodeIdx;
+        meta.ChunkIndex = chunkIdx;
+        meta.Lane = lane;
+    }
+
+    private Aabb2D ReadLaneBounds(int chunkIdx, int lane)
+    {
+        int b = chunkIdx << ChunkBoundsShift;
+        return new Aabb2D(_chunkBounds[b + lane], _chunkBounds[b + 8 + lane], _chunkBounds[b + 16 + lane], _chunkBounds[b + 24 + lane]);
+    }
+
+    private void WriteLaneBounds(int chunkIdx, int lane, in Aabb2D bounds)
+    {
+        int b = chunkIdx << ChunkBoundsShift;
+        _chunkBounds[b + lane] = bounds.Min.X;
+        _chunkBounds[b + 8 + lane] = bounds.Min.Y;
+        _chunkBounds[b + 16 + lane] = bounds.Max.X;
+        _chunkBounds[b + 24 + lane] = bounds.Max.Y;
+    }
+
+    private Aabb2D ReadEntryBounds(in QuadEntryMeta meta) => ReadLaneBounds(meta.ChunkIndex, meta.Lane);
+
 }
 
 public sealed class QuadTree<TValue> : QuadTree<TValue, TightPlacementPolicy, BalancedSplitPolicy>
