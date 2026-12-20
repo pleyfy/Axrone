@@ -182,6 +182,36 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         return true;
     }
 
+    private static uint ComputeOverlapMask128(
+        float[] bounds,
+        int baseOffset,
+        int count,
+        Vector128<float> qMinX,
+        Vector128<float> qMinY,
+        Vector128<float> qMaxX,
+        Vector128<float> qMaxY)
+    {
+        ref float b = ref bounds[baseOffset];
+        Vector128<float> lo =
+            Vector128.LessThanOrEqual(Vector128.LoadUnsafe(ref b), qMaxX) &
+            Vector128.GreaterThanOrEqual(Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 16)), qMinX) &
+            Vector128.LessThanOrEqual(Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 8)), qMaxY) &
+            Vector128.GreaterThanOrEqual(Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 24)), qMinY);
+        uint validMask = (1u << count) - 1u;
+        uint mask = Vector128.ExtractMostSignificantBits(lo);
+        if ((validMask & 0xF0u) != 0u)
+        {
+            Vector128<float> hi =
+                Vector128.LessThanOrEqual(Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 4)), qMaxX) &
+                Vector128.GreaterThanOrEqual(Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 20)), qMinX) &
+                Vector128.LessThanOrEqual(Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 12)), qMaxY) &
+                Vector128.GreaterThanOrEqual(Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 28)), qMinY);
+            mask |= Vector128.ExtractMostSignificantBits(hi) << 4;
+        }
+
+        return mask & validMask;
+    }
+
     private static uint ComputeOverlapMaskScalar(float[] bounds, int baseOffset, int count, in Aabb2D region)
     {
         ref float b = ref bounds[baseOffset];
@@ -198,6 +228,37 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         }
 
         return mask;
+    }
+
+    private static uint ComputeDistanceMask128(
+        float[] bounds,
+        int baseOffset,
+        int count,
+        Vector128<float> qPx,
+        Vector128<float> qPy,
+        Vector128<float> qMaxDistSq)
+    {
+        ref float b = ref bounds[baseOffset];
+        Vector128<float> loDx = Vector128.Max(
+            Vector128.Max(Vector128.LoadUnsafe(ref b) - qPx, qPx - Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 16))),
+            Vector128<float>.Zero);
+        Vector128<float> loDy = Vector128.Max(
+            Vector128.Max(Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 8)) - qPy, qPy - Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 24))),
+            Vector128<float>.Zero);
+        uint validMask = (1u << count) - 1u;
+        uint mask = Vector128.ExtractMostSignificantBits(Vector128.LessThanOrEqual((loDx * loDx) + (loDy * loDy), qMaxDistSq));
+        if ((validMask & 0xF0u) != 0u)
+        {
+            Vector128<float> hiDx = Vector128.Max(
+                Vector128.Max(Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 4)) - qPx, qPx - Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 20))),
+                Vector128<float>.Zero);
+            Vector128<float> hiDy = Vector128.Max(
+                Vector128.Max(Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 12)) - qPy, qPy - Vector128.LoadUnsafe(ref Unsafe.Add(ref b, 28))),
+                Vector128<float>.Zero);
+            mask |= Vector128.ExtractMostSignificantBits(Vector128.LessThanOrEqual((hiDx * hiDx) + (hiDy * hiDy), qMaxDistSq)) << 4;
+        }
+
+        return mask & validMask;
     }
 
     private static uint ComputeDistanceMaskScalar(float[] bounds, int baseOffset, int count, float px, float py, float maxDistSq)
