@@ -107,3 +107,102 @@ public readonly struct TightPlacementPolicy : IQuadPlacementPolicy
         item.Min.X >= nodeCx - nodeHx && item.Max.X <= nodeCx + nodeHx &&
         item.Min.Y >= nodeCy - nodeHy && item.Max.Y <= nodeCy + nodeHy;
 }
+
+public readonly struct LoosePlacementPolicy : IQuadPlacementPolicy
+{
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    public static bool CanRootChildrenOverlap(in Aabb2D worldBounds, in Aabb2D query) => true;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    public static uint ComputeChildMask(
+        float parentCx,
+        float parentCy,
+        float parentHx,
+        float parentHy,
+        in Aabb2D query)
+    {
+        float chx = parentHx * 0.5f;
+        float chy = parentHy * 0.5f;
+        float lhx = chx * 2f;
+        float lhy = chy * 2f;
+
+        float wCx = parentCx - chx;
+        float eCx = parentCx + chx;
+        float sCy = parentCy - chy;
+        float nCy = parentCy + chy;
+
+        bool wHit = query.Min.X <= wCx + lhx && query.Max.X >= wCx - lhx;
+        bool eHit = query.Min.X <= eCx + lhx && query.Max.X >= eCx - lhx;
+        bool sHit = query.Min.Y <= sCy + lhy && query.Max.Y >= sCy - lhy;
+        bool nHit = query.Min.Y <= nCy + lhy && query.Max.Y >= nCy - lhy;
+
+        uint xMask = (wHit ? 0b0101u : 0u) | (eHit ? 0b1010u : 0u);
+        uint yMask = (sHit ? 0b0011u : 0u) | (nHit ? 0b1100u : 0u);
+        return xMask & yMask;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    public static void GetChildBounds(
+        float parentCx,
+        float parentCy,
+        float parentHx,
+        float parentHy,
+        int childOffset,
+        out float minX,
+        out float minY,
+        out float maxX,
+        out float maxY)
+    {
+        float chx = parentHx * 0.5f;
+        float chy = parentHy * 0.5f;
+        float lhx = chx * 2f;
+        float lhy = chy * 2f;
+        float ccx = (childOffset & 1) != 0 ? parentCx + chx : parentCx - chx;
+        float ccy = (childOffset & 2) != 0 ? parentCy + chy : parentCy - chy;
+        minX = ccx - lhx;
+        maxX = ccx + lhx;
+        minY = ccy - lhy;
+        maxY = ccy + lhy;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    public static int SelectChild(
+        float nodeCx,
+        float nodeCy,
+        float nodeHx,
+        float nodeHy,
+        in Aabb2D item)
+    {
+        float chx = nodeHx * 0.5f;
+        float chy = nodeHy * 0.5f;
+        int east = item.Center.X >= nodeCx ? 1 : 0;
+        int north = item.Center.Y >= nodeCy ? 2 : 0;
+
+        float ccx = east != 0 ? nodeCx + chx : nodeCx - chx;
+        float ccy = north != 0 ? nodeCy + chy : nodeCy - chy;
+        float lhx = chx * 2f;
+        float lhy = chy * 2f;
+
+        if (item.Min.X >= ccx - lhx && item.Max.X <= ccx + lhx &&
+            item.Min.Y >= ccy - lhy && item.Max.Y <= ccy + lhy)
+        {
+            return east | north;
+        }
+
+        return -1;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    public static bool FitsInNode(
+        float nodeCx,
+        float nodeCy,
+        float nodeHx,
+        float nodeHy,
+        in Aabb2D item)
+    {
+        float lhx = nodeHx * 2f;
+        float lhy = nodeHy * 2f;
+        return item.Min.X >= nodeCx - lhx && item.Max.X <= nodeCx + lhx &&
+               item.Min.Y >= nodeCy - lhy && item.Max.Y <= nodeCy + lhy;
+    }
+}
