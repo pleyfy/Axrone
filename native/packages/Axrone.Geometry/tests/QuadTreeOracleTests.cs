@@ -70,6 +70,75 @@ public class QuadTreeOracleTests
         }
     }
 
+    [Fact]
+    public void MixedMutations_MatchBruteForce()
+    {
+        uint state = Seed ^ 0xC0FFEEU;
+        QuadTree<int, TightPlacementPolicy, FineSplitPolicy> tree = new(
+            in s_root,
+            new QuadTreeConfig { InitialNodeCapacity = 16, InitialElementCapacity = 32 });
+
+        using (tree)
+        {
+            List<(int Id, Aabb2D Box)> items = [];
+            Dictionary<int, QuadHandle> handles = [];
+            int nextId = 0;
+
+            for (int i = 0; i < 64; i++)
+            {
+                Aabb2D box = RandomBox(ref state);
+                int id = nextId++;
+                handles[id] = tree.Insert(in box, id);
+                items.Add((id, box));
+            }
+
+            for (int op = 0; op < 160; op++)
+            {
+                int kind = (int)(NextUInt(ref state) % 4u);
+                if (kind == 0)
+                {
+                    Aabb2D box = RandomBox(ref state);
+                    int id = nextId++;
+                    handles[id] = tree.Insert(in box, id);
+                    items.Add((id, box));
+                }
+                else if (kind == 1 && items.Count > 0)
+                {
+                    int pick = (int)(NextUInt(ref state) % (uint)items.Count);
+                    (int id, Aabb2D _) = items[pick];
+                    Aabb2D moved = (NextUInt(ref state) % 10u) == 0u
+                        ? new Aabb2D(-4f, -4f, 2f, 2f)
+                        : RandomBox(ref state);
+                    bool expected = s_root.Contains(in moved);
+                    tree.Update(handles[id], in moved).Should().Be(expected);
+                    if (expected)
+                    {
+                        items[pick] = (id, moved);
+                        tree.TryGetBounds(handles[id], out Aabb2D stored).Should().BeTrue();
+                        stored.Should().Be(moved);
+                    }
+                }
+                else if (kind == 2 && items.Count > 0)
+                {
+                    int pick = (int)(NextUInt(ref state) % (uint)items.Count);
+                    int id = items[pick].Id;
+                    tree.Remove(handles[id]).Should().BeTrue();
+                    tree.IsAlive(handles[id]).Should().BeFalse();
+                    tree.Remove(handles[id]).Should().BeFalse();
+                    items.RemoveAt(pick);
+                }
+                else
+                {
+                    Aabb2D region = RandomRegion(ref state);
+                    VerifyOverlapQuery(tree, items, in region);
+                    VerifyNearestQuery(tree, items, ref state);
+                }
+
+                tree.Count.Should().Be(items.Count);
+            }
+        }
+    }
+
     private static void VerifyOverlapQuery<TTree>(
         TTree tree,
         List<(int Id, Aabb2D Box)> items,
