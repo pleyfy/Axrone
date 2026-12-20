@@ -104,6 +104,89 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         public float Metric;
     }
 
+    public int QueryOverlaps<TVisitor>(in Aabb2D region, ref TVisitor visitor)
+        where TVisitor : struct, IQuadVisitor<TValue>, allows ref struct
+    {
+        ValidateRegion(in region);
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            return QueryRegionCore<TVisitor, QuadOverlapFilter>(in region, ref visitor);
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    public int QueryContains<TVisitor>(in Aabb2D region, ref TVisitor visitor)
+        where TVisitor : struct, IQuadVisitor<TValue>, allows ref struct
+    {
+        ValidateRegion(in region);
+        EnterOperation();
+        try
+        {
+            ThrowIfDisposed();
+            return QueryRegionCore<TVisitor, QuadContainsFilter>(in region, ref visitor);
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    public int QueryPoint<TVisitor>(float x, float y, ref TVisitor visitor)
+        where TVisitor : struct, IQuadVisitor<TValue>, allows ref struct
+    {
+        if (!float.IsFinite(x))
+        {
+            ThrowHelper.ThrowArgumentOutOfRange(nameof(x));
+        }
+
+        if (!float.IsFinite(y))
+        {
+            ThrowHelper.ThrowArgumentOutOfRange(nameof(y));
+        }
+
+        Aabb2D point = new(x, y, x, y);
+        return QueryOverlaps(in point, ref visitor);
+    }
+
+    public int CountOverlaps(in Aabb2D region)
+    {
+        CountingVisitor visitor = default;
+        return QueryOverlaps(in region, ref visitor);
+    }
+
+    public bool AnyOverlap(in Aabb2D region)
+    {
+        AnyVisitor visitor = default;
+        return QueryOverlaps(in region, ref visitor) != 0;
+    }
+
+    public int CollectOverlaps(in Aabb2D region, Span<QuadHandle> destination)
+    {
+        if (destination.IsEmpty)
+        {
+            ValidateRegion(in region);
+            EnterOperation();
+            try
+            {
+                ThrowIfDisposed();
+                return 0;
+            }
+            finally
+            {
+                ExitOperation();
+            }
+        }
+
+        HandleSpanVisitor visitor = new(destination);
+        _ = QueryOverlaps(in region, ref visitor);
+        return visitor.Count;
+    }
+
     internal static uint ComputeOverlapMask(float[] bounds, int baseOffset, int count, in Aabb2D region)
     {
         if (Vector256.IsHardwareAccelerated)
@@ -420,6 +503,195 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         stack[sp++] = items[1];
         stack[sp++] = items[2];
         stack[sp++] = items[3];
+    }
+
+    private int QueryRegionCore<TVisitor, TFilter>(in Aabb2D region, ref TVisitor visitor)
+        where TVisitor : struct, IQuadVisitor<TValue>, allows ref struct
+        where TFilter : struct, IQuadRegionFilter
+    {
+        if (Volatile.Read(ref _count) == 0)
+        {
+            return 0;
+        }
+
+        int spinCount = 0;
+        while (true)
+        {
+            long version = Volatile.Read(ref _state.Version);
+            if ((version & 1L) == 0L)
+            {
+                QueryContext context = new(this);
+                int found = 0;
+                if (ExecuteRegion<TVisitor, TFilter>(ref context, in region, ref visitor, ref found) &&
+                    version == Volatile.Read(ref _state.Version))
+                {
+                    return found;
+                }
+            }
+
+            visitor.Reset();
+            AdaptiveSpinBackoff.Advance(ref spinCount);
+            if (spinCount > MaxSpinBeforeLock)
+            {
+                lock (_syncLock)
+                {
+                    ThrowIfDisposed();
+                    visitor.Reset();
+                    QueryContext context = new(this);
+                    int found = 0;
+                    if (!ExecuteRegion<TVisitor, TFilter>(ref context, in region, ref visitor, ref found))
+                    {
+                        ThrowHelper.ThrowInvalidOperation("QuadTree storage was inconsistent while locked.");
+                    }
+
+                    return found;
+                }
+            }
+        }
+    }
+
+    private bool ExecuteRegion<TVisitor, TFilter>(ref QueryContext context, in Aabb2D region, ref TVisitor visitor, ref int found)
+        where TVisitor : struct, IQuadVisitor<TValue>, allows ref struct
+        where TFilter : struct, IQuadRegionFilter
+    {
+        Span<int> stack = stackalloc int[NodeStackCapacity];
+        int sp = 0;
+        stack[sp++] = 0;
+
+        int nodeLength = context.Nodes.Length;
+        bool use256 = Vector256.IsHardwareAccelerated;
+        bool use128 = !use256 && Vector128.IsHardwareAccelerated;
+        Vector256<float> q256MinX = default;
+        Vector256<float> q256MinY = default;
+        Vector256<float> q256MaxX = default;
+        Vector256<float> q256MaxY = default;
+        Vector128<float> q128MinX = default;
+        Vector128<float> q128MinY = default;
+        Vector128<float> q128MaxX = default;
+        Vector128<float> q128MaxY = default;
+        if (use256)
+        {
+            q256MinX = Vector256.Create(region.Min.X);
+            q256MinY = Vector256.Create(region.Min.Y);
+            q256MaxX = Vector256.Create(region.Max.X);
+            q256MaxY = Vector256.Create(region.Max.Y);
+        }
+        else if (use128)
+        {
+            q128MinX = Vector128.Create(region.Min.X);
+            q128MinY = Vector128.Create(region.Min.Y);
+            q128MaxX = Vector128.Create(region.Max.X);
+            q128MaxY = Vector128.Create(region.Max.Y);
+        }
+
+        int matched = 0;
+        while (sp > 0)
+        {
+            int nodeIdx = stack[--sp];
+            if ((uint)nodeIdx >= (uint)nodeLength || --context.Budget < 0)
+            {
+                return false;
+            }
+
+            QuadNode node = context.Nodes[nodeIdx];
+            int chunkIdx = node.HeadChunk;
+            while (chunkIdx >= 0)
+            {
+                if (--context.Budget < 0 || (uint)chunkIdx >= (uint)context.MaxChunk)
+                {
+                    return false;
+                }
+
+                ChunkLink link = context.ChunkLinks[chunkIdx];
+                int count = link.Count;
+                if ((uint)(count - 1) >= (uint)LanesPerChunk)
+                {
+                    return false;
+                }
+
+                int boundsBase = chunkIdx << ChunkBoundsShift;
+                uint mask = use256
+                    ? ComputeOverlapMask256(context.ChunkBounds, boundsBase, count, q256MinX, q256MinY, q256MaxX, q256MaxY)
+                    : use128
+                        ? ComputeOverlapMask128(context.ChunkBounds, boundsBase, count, q128MinX, q128MinY, q128MaxX, q128MaxY)
+                        : ComputeOverlapMaskScalar(context.ChunkBounds, boundsBase, count, in region);
+
+                if (mask != 0)
+                {
+                    int laneBase = chunkIdx << ChunkLaneShift;
+                    do
+                    {
+                        int lane = BitOperations.TrailingZeroCount(mask);
+                        mask &= mask - 1u;
+
+                        Aabb2D itemBounds = new(
+                            context.ChunkBounds[boundsBase + lane],
+                            context.ChunkBounds[boundsBase + 8 + lane],
+                            context.ChunkBounds[boundsBase + 16 + lane],
+                            context.ChunkBounds[boundsBase + 24 + lane]);
+
+                        if (!TFilter.Accept(in region, in itemBounds))
+                        {
+                            continue;
+                        }
+
+                        ulong packed = context.ChunkLanes[laneBase + lane];
+                        int entryIdx = (int)(uint)packed;
+                        if ((uint)entryIdx >= (uint)context.MaxEntry)
+                        {
+                            return false;
+                        }
+
+                        matched++;
+                        QuadHandle handle = new((uint)entryIdx, (uint)(packed >> 32), context.Epoch);
+                        if (!visitor.Visit(handle, in itemBounds, in context.Values[entryIdx]))
+                        {
+                            found = matched;
+                            return true;
+                        }
+                    }
+                    while (mask != 0);
+                }
+
+                chunkIdx = link.Next;
+            }
+
+            int firstChild = node.FirstChildIndex;
+            if (firstChild < 0)
+            {
+                continue;
+            }
+
+            if (nodeIdx == 0 && !TPlacement.CanRootChildrenOverlap(in _rootBounds, in region))
+            {
+                continue;
+            }
+
+            if (firstChild > nodeLength - 4)
+            {
+                return false;
+            }
+
+            uint childMask = TPlacement.ComputeChildMask(node.CenterX, node.CenterY, node.HalfX, node.HalfY, in region);
+            while (childMask != 0)
+            {
+                int offset = BitOperations.TrailingZeroCount(childMask);
+                childMask &= childMask - 1u;
+                int childIdx = firstChild + offset;
+                if (context.Nodes[childIdx].SubtreeCount > 0)
+                {
+                    if (sp >= NodeStackCapacity)
+                    {
+                        return false;
+                    }
+
+                    stack[sp++] = childIdx;
+                }
+            }
+        }
+
+        found = matched;
+        return true;
     }
 
 }
