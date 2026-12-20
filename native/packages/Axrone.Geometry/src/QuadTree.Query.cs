@@ -330,6 +330,12 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         return visitor.Count;
     }
 
+    public QuadOverlapEnumerable<TValue, TPlacement, TSplit> EnumerateOverlaps(in Aabb2D region)
+    {
+        ValidateRegion(in region);
+        return new QuadOverlapEnumerable<TValue, TPlacement, TSplit>(this, region);
+    }
+
     internal static uint ComputeOverlapMask(float[] bounds, int baseOffset, int count, in Aabb2D region)
     {
         if (Vector256.IsHardwareAccelerated)
@@ -1576,4 +1582,221 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
 
         return true;
     }
+}
+
+public readonly ref struct QuadOverlapEnumerable<TValue, TPlacement, TSplit>
+    where TValue : unmanaged
+    where TPlacement : struct, IQuadPlacementPolicy
+    where TSplit : struct, IQuadSubdivisionPolicy
+{
+    private readonly QuadTree<TValue, TPlacement, TSplit> _tree;
+    private readonly Aabb2D _region;
+
+    internal QuadOverlapEnumerable(QuadTree<TValue, TPlacement, TSplit> tree, Aabb2D region)
+    {
+        _tree = tree;
+        _region = region;
+    }
+
+    public QuadOverlapEnumerator<TValue, TPlacement, TSplit> GetEnumerator() => new(_tree, _region);
+}
+
+public ref struct QuadOverlapEnumerator<TValue, TPlacement, TSplit>
+    where TValue : unmanaged
+    where TPlacement : struct, IQuadPlacementPolicy
+    where TSplit : struct, IQuadSubdivisionPolicy
+{
+    private const int StackCapacity = QuadTree<TValue, TPlacement, TSplit>.NodeStackCapacity;
+    private const int BoundsShift = 5;
+    private const int LaneShift = 3;
+    private const int Lanes = 8;
+
+    [InlineArray(StackCapacity)]
+    private struct NodeStack
+    {
+        private int _element0;
+    }
+
+    private readonly QuadTree<TValue, TPlacement, TSplit> _tree;
+    private readonly Aabb2D _region;
+    private readonly QuadNode[] _nodes;
+    private readonly float[] _chunkBounds;
+    private readonly ulong[] _chunkLanes;
+    private readonly ChunkLink[] _chunkLinks;
+    private readonly TValue[] _values;
+    private readonly ulong _epoch;
+    private readonly int _maxChunk;
+    private readonly int _maxEntry;
+    private readonly long _capturedVersion;
+    private NodeStack _nodeStack;
+    private int _stackPtr;
+    private int _pendingChunk;
+    private int _currentChunk;
+    private uint _mask;
+    private QuadHit<TValue> _current;
+    private bool _disposed;
+
+    internal QuadOverlapEnumerator(QuadTree<TValue, TPlacement, TSplit> tree, Aabb2D region)
+    {
+        _tree = tree;
+        _region = region;
+        tree.CaptureEnumerationSnapshot(
+            out _nodes,
+            out _chunkBounds,
+            out _chunkLanes,
+            out _chunkLinks,
+            out _values,
+            out _epoch,
+            out _capturedVersion);
+        _maxChunk = Math.Min(
+            _chunkLinks.Length,
+            Math.Min(_chunkBounds.Length >> BoundsShift, _chunkLanes.Length >> LaneShift));
+        _maxEntry = _values.Length;
+        _nodeStack = default;
+        _stackPtr = 0;
+        _pendingChunk = -1;
+        _currentChunk = -1;
+        _mask = 0;
+        _current = default;
+        _disposed = false;
+        if (tree.Count > 0)
+        {
+            _nodeStack[0] = 0;
+            _stackPtr = 1;
+        }
+    }
+
+    public readonly QuadHit<TValue> Current
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _current;
+    }
+
+    public bool MoveNext()
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        _tree.EnsureEnumerationValid(_capturedVersion);
+
+        if (_mask != 0)
+        {
+            int lane = BitOperations.TrailingZeroCount(_mask);
+            _mask &= _mask - 1u;
+            SetCurrent(lane);
+            return true;
+        }
+
+        return MoveNextSlow();
+    }
+
+    public void Dispose()
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            _tree.ExitOperation();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool MoveNextSlow()
+    {
+        while (true)
+        {
+            while (_pendingChunk >= 0)
+            {
+                int chunkIdx = _pendingChunk;
+                if ((uint)chunkIdx >= (uint)_maxChunk)
+                {
+                    ThrowInconsistent();
+                }
+
+                ChunkLink link = _chunkLinks[chunkIdx];
+                _pendingChunk = link.Next;
+                int count = link.Count;
+                if ((uint)(count - 1) >= (uint)Lanes)
+                {
+                    ThrowInconsistent();
+                }
+
+                uint mask = QuadTree<TValue, TPlacement, TSplit>.ComputeOverlapMask(_chunkBounds, chunkIdx << BoundsShift, count, in _region);
+                if (mask != 0)
+                {
+                    _currentChunk = chunkIdx;
+                    int lane = BitOperations.TrailingZeroCount(mask);
+                    _mask = mask & (mask - 1u);
+                    SetCurrent(lane);
+                    return true;
+                }
+            }
+
+            if (_stackPtr == 0)
+            {
+                _current = default;
+                return false;
+            }
+
+            int nodeIdx = _nodeStack[--_stackPtr];
+            if ((uint)nodeIdx >= (uint)_nodes.Length)
+            {
+                ThrowInconsistent();
+            }
+
+            QuadNode node = _nodes[nodeIdx];
+            _pendingChunk = node.HeadChunk;
+
+            int firstChild = node.FirstChildIndex;
+            if (firstChild >= 0 && (nodeIdx != 0 || TPlacement.CanRootChildrenOverlap(_tree.Bounds, in _region)))
+            {
+                if (firstChild > _nodes.Length - 4)
+                {
+                    ThrowInconsistent();
+                }
+
+                uint childMask = TPlacement.ComputeChildMask(node.CenterX, node.CenterY, node.HalfX, node.HalfY, in _region);
+                while (childMask != 0)
+                {
+                    int offset = BitOperations.TrailingZeroCount(childMask);
+                    childMask &= childMask - 1u;
+                    int childIdx = firstChild + offset;
+                    if (_nodes[childIdx].SubtreeCount > 0)
+                    {
+                        if (_stackPtr >= StackCapacity)
+                        {
+                            ThrowInconsistent();
+                        }
+
+                        _nodeStack[_stackPtr++] = childIdx;
+                    }
+                }
+            }
+        }
+    }
+
+    private void SetCurrent(int lane)
+    {
+        int boundsBase = _currentChunk << BoundsShift;
+        Aabb2D bounds = new(
+            _chunkBounds[boundsBase + lane],
+            _chunkBounds[boundsBase + 8 + lane],
+            _chunkBounds[boundsBase + 16 + lane],
+            _chunkBounds[boundsBase + 24 + lane]);
+        ulong packed = _chunkLanes[(_currentChunk << LaneShift) + lane];
+        int entryIdx = (int)(uint)packed;
+        if ((uint)entryIdx >= (uint)_maxEntry)
+        {
+            ThrowInconsistent();
+        }
+
+        _current = new QuadHit<TValue>(
+            new QuadHandle((uint)entryIdx, (uint)(packed >> 32), _epoch),
+            bounds,
+            _values[entryIdx]);
+    }
+
+    private static void ThrowInconsistent() =>
+        ThrowHelper.ThrowInvalidOperation("QuadTree storage was inconsistent during enumeration.");
 }
