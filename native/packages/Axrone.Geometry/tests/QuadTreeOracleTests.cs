@@ -176,6 +176,45 @@ public class QuadTreeOracleTests
         retired.Should().OnlyContain(h => h != live);
     }
 
+    [Fact]
+    public void StaticSplit_NeverMerges_StillCorrect()
+    {
+        uint state = Seed ^ 0x1234U;
+        QuadTree<int, TightPlacementPolicy, StaticSplitPolicy> tree = new(
+            in s_root,
+            new QuadTreeConfig { InitialNodeCapacity = 4, InitialElementCapacity = 8 });
+
+        using (tree)
+        {
+            QuadHandle[] handles = new QuadHandle[40];
+            for (int i = 0; i < handles.Length; i++)
+            {
+                Aabb2D box = new(
+                    NextRange(ref state, 100f, 120f),
+                    NextRange(ref state, 100f, 120f),
+                    NextRange(ref state, 120f, 140f),
+                    NextRange(ref state, 120f, 140f));
+                handles[i] = tree.Insert(in box, i);
+            }
+
+            int nodesAfterInsert = tree.NodeHighWater;
+            nodesAfterInsert.Should().BeGreaterThan(4);
+
+            for (int i = 0; i < handles.Length; i++)
+            {
+                tree.Remove(handles[i]).Should().BeTrue();
+            }
+
+            tree.Count.Should().Be(0);
+            tree.NodeHighWater.Should().Be(nodesAfterInsert);
+            tree.FreeNodeBlockHead.Should().Be(-1);
+
+            QuadHandle again = tree.Insert(new Aabb2D(1f, 1f, 3f, 3f), 1);
+            tree.IsAlive(again).Should().BeTrue();
+            tree.Count.Should().Be(1);
+        }
+    }
+
     private static void VerifyOverlapQuery<TTree>(
         TTree tree,
         List<(int Id, Aabb2D Box)> items,
