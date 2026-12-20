@@ -283,6 +283,65 @@ public class QuadTreeTests
     }
 
     [Fact]
+    public void EnumerateOverlaps_YieldsMatchingHits()
+    {
+        using QuadTree<int> tree = CreateTree();
+        tree.Insert(Box(1f, 1f, 1f, 1f), 1);
+        tree.Insert(Box(5f, 5f, 1f, 1f), 2);
+        tree.Insert(Box(15f, 15f, 1f, 1f), 3);
+
+        List<int> seen = [];
+        foreach (QuadHit<int> hit in tree.EnumerateOverlaps(Box(0f, 0f, 7f, 7f)))
+        {
+            hit.Handle.IsValid.Should().BeTrue();
+            seen.Add(hit.Value);
+        }
+
+        seen.OrderBy(v => v).Should().Equal(1, 2);
+    }
+
+    [Fact]
+    public void EnumerateOverlaps_CurrentBeforeMoveNext_IsInvalid()
+    {
+        using QuadTree<int> tree = CreateTree();
+        tree.Insert(Box(1f, 1f, 1f, 1f), 1);
+
+        QuadOverlapEnumerator<int, TightPlacementPolicy, BalancedSplitPolicy> enumerator =
+            tree.EnumerateOverlaps(in s_root).GetEnumerator();
+
+        enumerator.Current.Handle.IsValid.Should().BeFalse();
+        enumerator.MoveNext().Should().BeTrue();
+        enumerator.MoveNext().Should().BeFalse();
+        enumerator.Dispose();
+    }
+
+    [Fact]
+    public void EnumerateOverlaps_Throws_WhenTreeMutates()
+    {
+        using QuadTree<int> tree = CreateTree();
+        tree.Insert(Box(1f, 1f, 1f, 1f), 1);
+
+        QuadOverlapEnumerator<int, TightPlacementPolicy, BalancedSplitPolicy> enumerator =
+            tree.EnumerateOverlaps(in s_root).GetEnumerator();
+        enumerator.MoveNext().Should().BeTrue();
+
+        tree.Insert(Box(2f, 2f, 1f, 1f), 2);
+
+        bool threw = false;
+        try
+        {
+            enumerator.MoveNext();
+        }
+        catch (InvalidOperationException)
+        {
+            threw = true;
+        }
+
+        threw.Should().BeTrue();
+        enumerator.Dispose();
+    }
+
+    [Fact]
     public void QueryPoint_ReportsBoxesContainingPoint()
     {
         using QuadTree<int> tree = CreateTree();
