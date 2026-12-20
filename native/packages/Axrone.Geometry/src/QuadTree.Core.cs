@@ -936,6 +936,78 @@ public partial class QuadTree<TValue, TPlacement, TSplit> : IQuadIndex<TValue>
         return nodeIdx;
     }
 
+    private void TryCollapseAncestors(int startNodeIdx)
+    {
+        int parentIdx = _nodeParents[startNodeIdx];
+        Span<float> copyBounds = stackalloc float[BoundsFloatsPerChunk];
+        Span<ulong> copyLanes = stackalloc ulong[LanesPerChunk];
+
+        while (parentIdx >= 0)
+        {
+            ref QuadNode parent = ref _nodes[parentIdx];
+            if (parent.SubtreeCount > TSplit.MergeThreshold)
+            {
+                return;
+            }
+
+            int firstChild = parent.FirstChildIndex;
+            if (firstChild < 0)
+            {
+                return;
+            }
+
+            if (_nodes[firstChild].FirstChildIndex >= 0 ||
+                _nodes[firstChild + 1].FirstChildIndex >= 0 ||
+                _nodes[firstChild + 2].FirstChildIndex >= 0 ||
+                _nodes[firstChild + 3].FirstChildIndex >= 0)
+            {
+                return;
+            }
+
+            for (int offset = 0; offset < 4; offset++)
+            {
+                int childIdx = firstChild + offset;
+                int chunkIdx = _nodes[childIdx].HeadChunk;
+                _nodes[childIdx].HeadChunk = -1;
+                _nodes[childIdx].ItemCount = 0;
+                _nodes[childIdx].SubtreeCount = 0;
+
+                while (chunkIdx >= 0)
+                {
+                    ChunkLink link = _chunkLinks[chunkIdx];
+                    int count = link.Count;
+                    int boundsBase = chunkIdx << ChunkBoundsShift;
+                    _chunkBounds.AsSpan(boundsBase, BoundsFloatsPerChunk).CopyTo(copyBounds);
+                    int laneBase = chunkIdx << ChunkLaneShift;
+                    _chunkLanes.AsSpan(laneBase, LanesPerChunk).CopyTo(copyLanes);
+                    ReleaseChunk(chunkIdx);
+
+                    for (int lane = 0; lane < count; lane++)
+                    {
+                        Aabb2D itemBounds = new(
+                            copyBounds[lane],
+                            copyBounds[8 + lane],
+                            copyBounds[16 + lane],
+                            copyBounds[24 + lane]);
+                        ulong packed = copyLanes[lane];
+                        int entryIdx = (int)(uint)packed;
+                        uint generation = (uint)(packed >> 32);
+                        InsertIntoNodeChunk(parentIdx, entryIdx, generation, in itemBounds);
+                        _nodes[parentIdx].ItemCount++;
+                    }
+
+                    chunkIdx = link.Next;
+                }
+            }
+
+            parent = ref _nodes[parentIdx];
+            Volatile.Write(ref parent.FirstChildIndex, -1);
+            _nodes[firstChild].FirstChildIndex = _freeNodeBlockHead;
+            _freeNodeBlockHead = firstChild;
+            parentIdx = _nodeParents[parentIdx];
+        }
+    }
+
     private Aabb2D ReadLaneBounds(int chunkIdx, int lane)
     {
         int b = chunkIdx << ChunkBoundsShift;
