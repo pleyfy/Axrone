@@ -182,6 +182,39 @@ public partial class QuadTree<TValue, TPlacement, TSplit>
         return true;
     }
 
+    private static uint ComputeOverlapMaskScalar(float[] bounds, int baseOffset, int count, in Aabb2D region)
+    {
+        ref float b = ref bounds[baseOffset];
+        uint mask = 0;
+        for (int lane = 0; lane < count; lane++)
+        {
+            if (Unsafe.Add(ref b, lane) <= region.Max.X &&
+                Unsafe.Add(ref b, 16 + lane) >= region.Min.X &&
+                Unsafe.Add(ref b, 8 + lane) <= region.Max.Y &&
+                Unsafe.Add(ref b, 24 + lane) >= region.Min.Y)
+            {
+                mask |= 1u << lane;
+            }
+        }
+
+        return mask;
+    }
+
+    private static uint ComputeDistanceMaskScalar(float[] bounds, int baseOffset, int count, float px, float py, float maxDistSq)
+    {
+        ref float b = ref bounds[baseOffset];
+        uint mask = 0;
+        for (int lane = 0; lane < count; lane++)
+        {
+            if (PointToAabbDistanceSq(px, py, Unsafe.Add(ref b, lane), Unsafe.Add(ref b, 8 + lane), Unsafe.Add(ref b, 16 + lane), Unsafe.Add(ref b, 24 + lane)) <= maxDistSq)
+            {
+                mask |= 1u << lane;
+            }
+        }
+
+        return mask;
+    }
+
     private static void PushSortedDescending(Span<NodeCandidate> stack, ref int sp, Span<NodeCandidate> items, int count)
     {
         if (count == 1)
