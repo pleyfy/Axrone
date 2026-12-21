@@ -272,21 +272,6 @@ public class DynamicTree2DTests
     }
 
     [Fact]
-    public async Task Complete_RejectsMutations_DrainSettles()
-    {
-        var tree = CreateTree();
-        tree.Insert(new Aabb2D(new Vec2(0, 0), new Vec2(1, 1)), "x");
-
-        tree.Complete();
-
-        Action insert = () => tree.Insert(new Aabb2D(new Vec2(2, 2), new Vec2(3, 3)), "y");
-        insert.Should().Throw<InvalidOperationException>();
-
-        await tree.DrainAsync();
-        tree.Dispose();
-    }
-
-    [Fact]
     public void Dispose_PoisonsOperations()
     {
         var tree = CreateTree();

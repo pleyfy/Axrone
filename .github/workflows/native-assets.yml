@@ -37,43 +37,43 @@ jobs:
         include:
           - os: windows-latest
             rid: win-x64
-            lib: axrone_draco.dll
+            lib: draco_aot.dll
             cmake_extra: '-A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
             ndk: false
             apt: ''
           - os: windows-latest
             rid: win-arm64
-            lib: axrone_draco.dll
+            lib: draco_aot.dll
             cmake_extra: '-A ARM64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
             ndk: false
             apt: ''
           - os: ubuntu-latest
             rid: linux-x64
-            lib: libaxrone_draco.so
+            lib: libdraco_aot.so
             cmake_extra: ''
             ndk: false
             apt: ''
           - os: ubuntu-latest
             rid: linux-arm64
-            lib: libaxrone_draco.so
+            lib: libdraco_aot.so
             cmake_extra: '-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++'
             ndk: false
             apt: g++-aarch64-linux-gnu
           - os: macos-14
             rid: osx-x64
-            lib: libaxrone_draco.dylib
+            lib: libdraco_aot.dylib
             cmake_extra: '-DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0'
             ndk: false
             apt: ''
           - os: macos-14
             rid: osx-arm64
-            lib: libaxrone_draco.dylib
+            lib: libdraco_aot.dylib
             cmake_extra: '-DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0'
             ndk: false
             apt: ''
           - os: ubuntu-latest
             rid: android-arm64
-            lib: libaxrone_draco.so
+            lib: libdraco_aot.so
             cmake_extra: '-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24'
             ndk: true
             apt: ''
@@ -97,7 +97,7 @@ jobs:
       - name: Configure draco bridge
         run: cmake -S extern/draco-bridge -B ../build/draco-${{ matrix.rid }} -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_extra }}
       - name: Build draco bridge
-        run: cmake --build ../build/draco-${{ matrix.rid }} --config Release --target axrone_draco
+        run: cmake --build ../build/draco-${{ matrix.rid }} --config Release --target draco_aot
       - name: Stage runtime asset
         run: |
           mkdir -p packages/Axrone.AssetGltf.Codecs/runtimes/${{ matrix.rid }}/native
@@ -108,8 +108,8 @@ jobs:
         run: |
           lib=$(find packages/Axrone.AssetGltf.Codecs/runtimes/${{ matrix.rid }}/native -type f | head -n 1)
           test -n "$lib"
-          for symbol in axr_draco_decode axr_draco_free axr_draco_point_count axr_draco_face_count \
-                        axr_draco_attribute_count axr_draco_attribute_info axr_draco_attribute_floats axr_draco_face_indices; do
+          for symbol in draco_aot_get_abi_info draco_aot_get_vtable draco_aot_decoder_create draco_aot_decoder_decode \
+                        draco_aot_decoder_extract_plan draco_aot_store_decode draco_aot_encoder_encode; do
             grep -aq "$symbol" "$lib" || { echo "missing export: $symbol"; exit 1; }
           done
           echo "exports ok: $lib"

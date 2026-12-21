@@ -7,22 +7,6 @@ public interface IArenaGrowthPolicy
     static abstract ByteSize ComputeNextSize(ByteSize currentCapacity, ByteSize minimumRequired, ByteSize maxCapacity);
 }
 
-/// <summary>Observability sink for chunk lifetime events.</summary>
-public interface IArenaMetricsSink
-{
-    /// <summary>A chunk was committed.</summary>
-    static abstract void OnChunkAllocated(ByteSize capacity);
-
-    /// <summary>A chunk was released.</summary>
-    static abstract void OnChunkFreed(ByteSize capacity);
-
-    /// <summary>An allocation could not be satisfied.</summary>
-    static abstract void OnAllocationFailed(ByteSize requestedBytes);
-
-    /// <summary>The arena was reset; the argument is the reclaimed total.</summary>
-    static abstract void OnReset(ByteSize totalAllocated);
-}
-
 /// <summary>Doubles the chunk size, clamped to the floor and the ceiling.</summary>
 public readonly struct GeometricGrowthPolicy : IArenaGrowthPolicy
 {
@@ -86,24 +70,4 @@ public readonly struct FixedGrowthPolicy : IArenaGrowthPolicy
         nuint curr = currentCapacity.Value;
         return new ByteSize(min > curr ? min : curr);
     }
-}
-
-/// <summary>Metrics sink that the JIT eliminates.</summary>
-public readonly struct NullMetricsSink : IArenaMetricsSink
-{
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public static void OnChunkAllocated(ByteSize capacity) { }
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public static void OnChunkFreed(ByteSize capacity) { }
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public static void OnAllocationFailed(ByteSize requestedBytes) { }
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public static void OnReset(ByteSize totalAllocated) { }
 }

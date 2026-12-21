@@ -10,6 +10,8 @@ internal sealed class UiMeasureCache
     private struct Entry
     {
         public uint Key;
+        public uint Generation;
+        public UiMeasureConstraints Constraints;
         public UiSize Size;
         public float Baseline;
         public bool HasBaseline;
@@ -20,14 +22,22 @@ internal sealed class UiMeasureCache
     private const uint HashMultiplier = 2654435761U;
 
     private Entry[] _entries = new Entry[InitialCapacity];
+    private uint _generation = 1;
     private int _count;
 
     public int Count => _count;
 
     public void Clear()
     {
-        Array.Clear(_entries, 0, _entries.Length);
         _count = 0;
+        uint next = _generation + 1;
+        if (next == 0)
+        {
+            Array.Clear(_entries, 0, _entries.Length);
+            next = 1;
+        }
+
+        _generation = next;
     }
 
     public bool TryGetInProgress(uint key)
@@ -41,7 +51,7 @@ internal sealed class UiMeasureCache
 
         int index = Find(key);
         ref Entry entry = ref _entries[index];
-        return entry.Key == key && !entry.Complete;
+        return entry.Generation == _generation && entry.Key == key && !entry.Complete;
     }
 
     public bool TryGetComplete(uint key, out UiMeasureResult result)
@@ -54,7 +64,27 @@ internal sealed class UiMeasureCache
 
         int index = Find(key);
         ref Entry entry = ref _entries[index];
-        if (entry.Key == key && entry.Complete)
+        if (entry.Generation == _generation && entry.Key == key && entry.Complete)
+        {
+            result = new UiMeasureResult(entry.Size, entry.Baseline, entry.HasBaseline);
+            return true;
+        }
+
+        result = default;
+        return false;
+    }
+
+    public bool TryGetComplete(uint key, in UiMeasureConstraints constraints, out UiMeasureResult result)
+    {
+        if (key == 0)
+        {
+            result = default;
+            return false;
+        }
+
+        int index = Find(key);
+        ref Entry entry = ref _entries[index];
+        if (entry.Generation == _generation && entry.Key == key && entry.Complete && entry.Constraints == constraints)
         {
             result = new UiMeasureResult(entry.Size, entry.Baseline, entry.HasBaseline);
             return true;
@@ -73,18 +103,23 @@ internal sealed class UiMeasureCache
 
         int index = Find(key);
         ref Entry entry = ref _entries[index];
-        if (entry.Key == key)
+        if (entry.Generation == _generation && entry.Key == key)
         {
+            entry.Complete = false;
             return;
         }
 
         entry.Key = key;
+        entry.Generation = _generation;
         entry.Complete = false;
         _count++;
         GrowIfNeeded();
     }
 
-    public void Store(uint key, in UiMeasureResult result)
+    public void Store(uint key, in UiMeasureResult result) =>
+        Store(key, default(UiMeasureConstraints), in result);
+
+    public void Store(uint key, in UiMeasureConstraints constraints, in UiMeasureResult result)
     {
         if (key == 0)
         {
@@ -93,15 +128,17 @@ internal sealed class UiMeasureCache
 
         int index = Find(key);
         ref Entry entry = ref _entries[index];
-        if (entry.Key != key)
+        if (entry.Generation != _generation || entry.Key != key)
         {
             entry.Key = key;
+            entry.Generation = _generation;
             _count++;
             GrowIfNeeded();
             index = Find(key);
             entry = ref _entries[index];
         }
 
+        entry.Constraints = constraints;
         entry.Size = result.Size;
         entry.Baseline = result.Baseline;
         entry.HasBaseline = result.HasBaseline;
@@ -112,9 +149,11 @@ internal sealed class UiMeasureCache
     {
         uint mask = (uint)(_entries.Length - 1);
         uint index = (key * HashMultiplier) & mask;
+        uint gen = _generation;
         while (true)
         {
-            if (_entries[index].Key == 0 || _entries[index].Key == key)
+            ref Entry entry = ref _entries[index];
+            if (entry.Generation != gen || entry.Key == key)
             {
                 return (int)index;
             }
@@ -133,16 +172,17 @@ internal sealed class UiMeasureCache
         Entry[] previous = _entries;
         Entry[] next = new Entry[previous.Length * 2];
         uint mask = (uint)(next.Length - 1);
+        uint gen = _generation;
         for (int i = 0; i < previous.Length; i++)
         {
             Entry entry = previous[i];
-            if (entry.Key == 0)
+            if (entry.Generation != gen)
             {
                 continue;
             }
 
             uint index = (entry.Key * HashMultiplier) & mask;
-            while (next[index].Key != 0)
+            while (next[index].Generation == gen)
             {
                 index = (index + 1) & mask;
             }

@@ -17,54 +17,6 @@ public interface IQuadVisitor<T> where T : unmanaged
 }
 
 /// <summary>
-/// Records what a quad tree did: inserts, removes, subdivisions and queries.
-/// The sink is a static-abstract contract so the tree stays instrumented
-/// without a delegate, an interface instance, or a counter object per visit.
-/// </summary>
-public interface IQuadMetricsSink
-{
-    /// <summary>Records that one element was added.</summary>
-    static abstract void RecordInsert();
-
-    /// <summary>Records that one element was removed.</summary>
-    static abstract void RecordRemove();
-
-    /// <summary>Records that one node was split.</summary>
-    static abstract void RecordSubdivision();
-
-    /// <summary>Records one range query and how many points it reported.</summary>
-    static abstract void RecordQuery(int count);
-}
-
-/// <summary>Discards every counter, which is what production builds want.</summary>
-public readonly struct NullQuadMetricsSink : IQuadMetricsSink
-{
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void RecordInsert()
-    {
-    }
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void RecordRemove()
-    {
-    }
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void RecordSubdivision()
-    {
-    }
-
-    /// <inheritdoc/>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void RecordQuery(int count)
-    {
-    }
-}
-
-/// <summary>
 /// Read half of a 2D point index: range scans and nearest search over the
 /// fixed root bounds the tree was built with.
 /// </summary>
@@ -119,7 +71,7 @@ public interface IQuadWriter<T> where T : unmanaged
 /// margin and no generational handle.
 /// </summary>
 /// <typeparam name="T">Payload type carried alongside the point.</typeparam>
-public interface IQuadIndex<T> : IQuadReader<T>, IQuadWriter<T>, ISpatialLifecycle, IDisposable, IAsyncDisposable
+public interface IQuadIndex<T> : IQuadReader<T>, IQuadWriter<T>, IDisposable
     where T : unmanaged
 {
 }

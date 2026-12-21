@@ -135,6 +135,9 @@ public sealed class BodyStore
         return new RigidTransform3D(body.Position, body.Rotation);
     }
 
+    /// <summary>True when a dynamic body transform was modified externally since the world last synced.</summary>
+    internal bool HasExternalDynamicMove;
+
     /// <summary>
     /// Moves a body without touching its velocities; wakes it. A static or
     /// kinematic placement is recorded as a pending relocation so the owning
@@ -152,6 +155,10 @@ public sealed class BodyStore
         if (body.Type != BodyType.Dynamic)
         {
             MarkRelocated(slot);
+        }
+        else
+        {
+            HasExternalDynamicMove = true;
         }
     }
 
@@ -633,6 +640,63 @@ public sealed class BodyStore
         }
     }
 
+    /// <summary>
+    /// Range-parallel velocity integration for large worlds (the caller gates
+    /// on worker count and live body count). Per-body math is slot-local, so
+    /// results are bit-identical to the serial path. Small worlds never take
+    /// this path, keeping their steady-state steps allocation-free.
+    /// </summary>
+    internal void IntegrateVelocitiesParallel(float dt, Vec3 gravity, bool clearForces, int workers)
+    {
+        if (!(dt > 0.0f))
+        {
+            ThrowHelper.ThrowInvalidOperation("Time step must be positive.");
+        }
+
+        BodyState[] storage = _bodies;
+        int capacity = _capacity;
+        System.Threading.Tasks.Parallel.For(0, workers, w =>
+        {
+            int start = (int)((long)w * capacity / workers);
+            int end = (int)((long)(w + 1) * capacity / workers);
+            for (int i = start; i < end; i++)
+                IntegrateVelocityBody(ref storage[i], dt, gravity, clearForces);
+        });
+    }
+
+    private static void IntegrateVelocityBody(ref BodyState body, float dt, Vec3 gravity, bool clearForces)
+    {
+        if ((body.Flags & BodyFlags.Awake) == 0 || (body.Flags & BodyFlags.Active) == 0)
+        {
+            return;
+        }
+
+        if (body.Type != BodyType.Dynamic)
+        {
+            return;
+        }
+
+        body.LinearVelocity += dt * ((gravity * body.GravityScale) + (body.Force * body.InverseMass));
+        body.AngularVelocity += dt * ContactSolver.ApplyInverseInertia(body.Rotation, body.InverseInertia, body.Torque);
+
+        body.LinearVelocity *= 1.0f / (1.0f + (dt * body.LinearDamping));
+        body.AngularVelocity *= 1.0f / (1.0f + (dt * body.AngularDamping));
+
+        if ((body.Flags & BodyFlags.FixedRotation) != 0)
+        {
+            body.AngularVelocity = Vec3.Zero;
+        }
+
+        body.LinearVelocity = CapSpeed(body.LinearVelocity, PhysicsConstants.MaxVelocity);
+        body.AngularVelocity = CapSpeed(body.AngularVelocity, PhysicsConstants.MaxAngularVelocity);
+
+        if (clearForces)
+        {
+            body.Force = Vec3.Zero;
+            body.Torque = Vec3.Zero;
+        }
+    }
+
     /// <summary>Rescales a velocity vector onto a speed cap; anything already inside passes through.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vec3 CapSpeed(Vec3 velocity, float cap)
@@ -738,9 +802,97 @@ public sealed class BodyStore
         }
     }
 
+    /// <summary>
+    /// Range-parallel position integration for large worlds (the caller gates
+    /// on worker count and live body count). Per-body integration is slot-local;
+    /// relocated slots are merged in ascending slot order, so the relocation
+    /// list and every body frame are bit-identical to the serial path.
+    /// </summary>
+    internal void IntegratePositionsParallel(float dt, float maxTranslation, float maxRotation, int workers)
+    {
+        if (!(dt > 0.0f))
+        {
+            ThrowHelper.ThrowInvalidOperation("Time step must be positive.");
+        }
+
+        BodyState[] storage = _bodies;
+        int capacity = _capacity;
+        int[][] relocated = new int[workers][];
+        int[] relocatedCounts = new int[workers];
+        for (int w = 0; w < workers; w++)
+            relocated[w] = new int[64];
+
+        System.Threading.Tasks.Parallel.For(0, workers, w =>
+        {
+            int start = (int)((long)w * capacity / workers);
+            int end = (int)((long)(w + 1) * capacity / workers);
+            int[] local = relocated[w];
+            int localCount = 0;
+            for (int i = start; i < end; i++)
+            {
+                if (IntegratePositionBody(ref storage[i], dt, maxTranslation, maxRotation))
+                {
+                    if (localCount >= local.Length)
+                    {
+                        Array.Resize(ref local, local.Length * 2);
+                        relocated[w] = local;
+                    }
+
+                    local[localCount++] = i;
+                }
+            }
+
+            relocatedCounts[w] = localCount;
+        });
+
+        for (int w = 0; w < workers; w++)
+        {
+            int[] local = relocated[w];
+            for (int k = 0; k < relocatedCounts[w]; k++)
+                MarkRelocated(local[k]);
+        }
+    }
+
+    private static bool IntegratePositionBody(ref BodyState body, float dt, float maxTranslation, float maxRotation)
+    {
+        if ((body.Flags & BodyFlags.Awake) == 0 || (body.Flags & BodyFlags.Active) == 0)
+        {
+            return false;
+        }
+
+        if (body.Type == BodyType.Static)
+        {
+            return false;
+        }
+
+        Vec3 travel = body.LinearVelocity * dt;
+        float travelSq = travel.LengthSquared();
+        if (travelSq > maxTranslation * maxTranslation)
+        {
+            travel *= maxTranslation / MathF.Sqrt(travelSq);
+        }
+
+        body.Position += travel;
+
+        float spinSq = body.AngularVelocity.LengthSquared();
+        if (spinSq > 0.0f)
+        {
+            float spin = MathF.Sqrt(spinSq);
+            float angle = MathF.Min(spin * dt, maxRotation);
+            Quat increment = Quat.CreateFromAxisAngle(body.AngularVelocity / spin, angle);
+            body.Rotation = (increment * body.Rotation).Normalize();
+        }
+
+        return body.Type == BodyType.Kinematic && (travel.LengthSquared() > 0.0f || spinSq > 0.0f);
+    }
+
     /// <summary>Internal slot access for the world and the solver; validated.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ref BodyState Slot(BodyId id) => ref _bodies[Validate(id)];
+
+    /// <summary>Unchecked slot access for callers that already hold a validated slot index.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ref BodyState SlotByIndex(int slot) => ref _bodies[slot];
 
     /// <summary>Raw slot of an identity without validation; the caller holds the invariant.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

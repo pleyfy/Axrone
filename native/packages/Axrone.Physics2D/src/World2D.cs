@@ -321,6 +321,11 @@ public sealed class World : IDisposable
     private PairKey[] _lastPairs;
     private PairKey[] _currentPairs;
     private int _lastPairCount;
+    private ulong[] _pairHashKeys = [];
+    private int[] _pairHashValues = [];
+    private int[] _pairHashStamps = [];
+    private bool[] _lastPairAlive = [];
+    private int _pairHashGeneration;
     private int _disposed;
 
     /// <summary>Gravity of the world.</summary>
@@ -1241,18 +1246,24 @@ public sealed class World : IDisposable
         _tree.FindPairs(ref collector, ref self);
 
         BeginWakePropagation();
+        bool hasPrevious = _previousCount > 0;
+        if (hasPrevious)
+        {
+            PreparePairHashTable(_previousCount);
+            for (int j = 0; j < _previousCount; j++)
+            {
+                InsertPairHash(PackPairKey(_previous[j].ShapeA, _previous[j].ShapeB), j);
+            }
+        }
+
         for (int i = 0; i < _contactCount; i++)
         {
             ContactCache carried = default;
             bool matched = false;
-            for (int j = 0; j < _previousCount; j++)
+            if (hasPrevious && TryFindPairHash(PackPairKey(_contacts[i].ShapeA, _contacts[i].ShapeB), out int slot))
             {
-                if (_previous[j].ShapeA == _contacts[i].ShapeA && _previous[j].ShapeB == _contacts[i].ShapeB)
-                {
-                    carried = _previous[j].Cache;
-                    matched = true;
-                    break;
-                }
+                carried = _previous[_pairHashValues[slot]].Cache;
+                matched = true;
             }
 
             if (!matched)
@@ -2107,16 +2118,32 @@ public sealed class World : IDisposable
             _currentPairs[i] = new PairKey(_contacts[i].ShapeA, _contacts[i].ShapeB, _contacts[i].BodyA, _contacts[i].BodyB, _contacts[i].IsSensor);
         }
 
+        bool hasLastPairs = _lastPairCount > 0;
+        if (hasLastPairs)
+        {
+            if (_lastPairAlive.Length < _lastPairCount)
+            {
+                _lastPairAlive = new bool[Math.Max(_lastPairCount, InitialContactCapacity)];
+            }
+            else
+            {
+                Array.Clear(_lastPairAlive, 0, _lastPairCount);
+            }
+
+            PreparePairHashTable(_lastPairCount);
+            for (int j = 0; j < _lastPairCount; j++)
+            {
+                InsertPairHash(PackPairKey(_lastPairs[j].ShapeA, _lastPairs[j].ShapeB), j);
+            }
+        }
+
         for (int i = 0; i < _contactCount; i++)
         {
             bool known = false;
-            for (int j = 0; j < _lastPairCount; j++)
+            if (hasLastPairs && TryFindPairHash(PackPairKey(_currentPairs[i].ShapeA, _currentPairs[i].ShapeB), out int slot))
             {
-                if (_lastPairs[j].ShapeA == _currentPairs[i].ShapeA && _lastPairs[j].ShapeB == _currentPairs[i].ShapeB)
-                {
-                    known = true;
-                    break;
-                }
+                known = true;
+                _lastPairAlive[_pairHashValues[slot]] = true;
             }
 
             EmitEvent(_currentPairs[i], known ? CollisionEventType.Stay : CollisionEventType.Begin);
@@ -2124,17 +2151,7 @@ public sealed class World : IDisposable
 
         for (int j = 0; j < _lastPairCount; j++)
         {
-            bool alive = false;
-            for (int i = 0; i < _contactCount; i++)
-            {
-                if (_currentPairs[i].ShapeA == _lastPairs[j].ShapeA && _currentPairs[i].ShapeB == _lastPairs[j].ShapeB)
-                {
-                    alive = true;
-                    break;
-                }
-            }
-
-            if (!alive)
+            if (!_lastPairAlive[j])
             {
                 EmitEvent(_lastPairs[j], CollisionEventType.End);
             }
@@ -2144,6 +2161,82 @@ public sealed class World : IDisposable
         _lastPairs = _currentPairs;
         _currentPairs = swap;
         _lastPairCount = _contactCount;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong PackPairKey(ShapeId shapeA, ShapeId shapeB) =>
+        ((ulong)shapeA.RawValue << 32) | shapeB.RawValue;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int HashPairKey(ulong key)
+    {
+        ulong x = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9UL;
+        return (int)(uint)(x >> 32);
+    }
+
+    private void PreparePairHashTable(int entryCount)
+    {
+        int minCapacity = Math.Max(16, entryCount * 2);
+        if (_pairHashKeys.Length < minCapacity)
+        {
+            int capacity = Math.Max(16, _pairHashKeys.Length == 0 ? 16 : _pairHashKeys.Length);
+            while (capacity < minCapacity)
+            {
+                capacity *= 2;
+            }
+
+            _pairHashKeys = new ulong[capacity];
+            _pairHashValues = new int[capacity];
+            _pairHashStamps = new int[capacity];
+            _pairHashGeneration = 1;
+            return;
+        }
+
+        int nextGen = _pairHashGeneration + 1;
+        if (nextGen == 0)
+        {
+            Array.Clear(_pairHashStamps);
+            nextGen = 1;
+        }
+
+        _pairHashGeneration = nextGen;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void InsertPairHash(ulong key, int value)
+    {
+        int mask = _pairHashKeys.Length - 1;
+        int slot = HashPairKey(key) & mask;
+        int gen = _pairHashGeneration;
+        while (_pairHashStamps[slot] == gen)
+        {
+            slot = (slot + 1) & mask;
+        }
+
+        _pairHashStamps[slot] = gen;
+        _pairHashKeys[slot] = key;
+        _pairHashValues[slot] = value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryFindPairHash(ulong key, out int slot)
+    {
+        int mask = _pairHashKeys.Length - 1;
+        int idx = HashPairKey(key) & mask;
+        int gen = _pairHashGeneration;
+        while (_pairHashStamps[idx] == gen)
+        {
+            if (_pairHashKeys[idx] == key)
+            {
+                slot = idx;
+                return true;
+            }
+
+            idx = (idx + 1) & mask;
+        }
+
+        slot = -1;
+        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

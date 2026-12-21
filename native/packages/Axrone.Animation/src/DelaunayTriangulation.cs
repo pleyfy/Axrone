@@ -83,7 +83,13 @@ internal static class DelaunayTriangulation
                 continue;
             }
 
-            triangles.RemoveAll(bad.Contains);
+            for (int i = triangles.Count - 1; i >= 0; i--)
+            {
+                if (bad.Contains(triangles[i]))
+                {
+                    triangles.RemoveAt(i);
+                }
+            }
 
             foreach (KeyValuePair<(int A, int B), int> edge in edges)
             {

@@ -543,7 +543,7 @@ public sealed class SceneGlDynamicShaderTests : IDisposable
             _fixture.Assets.CreateId<MaterialAssetTag>(MaterialName),
             shader.Id,
             new SceneMaterialSurface(),
-            MaterialContractV2.BuildPassesFromPlan(MaterialModelId.Volume));
+            MaterialContract.BuildPassesFromPlan(MaterialModelId.Volume));
 
         SceneGlMaterial gpuMaterial = _fixture.Register(shader, material);
         SceneGlDrawExecutor.ApplyState(
@@ -586,7 +586,7 @@ public sealed class SceneGlDynamicShaderTests : IDisposable
     public void BlendMapper_UsesMatchedSecondaryPassBlendWhenProvided()
     {
         SceneShaderDefinition shader = _fixture.ShaderDefinition(blend: false);
-        SceneMaterialPass[] passes = MaterialContractV2.BuildPassesFromPlan(MaterialModelId.Pbr);
+        SceneMaterialPass[] passes = MaterialContract.BuildPassesFromPlan(MaterialModelId.Pbr);
         SceneMaterialDefinition material = new(
             _fixture.Assets.CreateId<MaterialAssetTag>(MaterialName),
             shader.Id,

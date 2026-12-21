@@ -15,6 +15,10 @@ internal static class X8664Prober
         if (X86Base.IsSupported)
         {
             p0 |= 1UL << (byte)SimdFeature.X86Base;
+            if (X86Base.X64.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.X86Base64;
+            }
             if (Sse.IsSupported)
             {
                 p0 |= 1UL << (byte)SimdFeature.Sse;
@@ -65,9 +69,19 @@ internal static class X8664Prober
                 p0 |= 1UL << (byte)SimdFeature.Bmi1;
             }
 
+            if (Bmi1.X64.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.Bmi1_64;
+            }
+
             if (Bmi2.IsSupported)
             {
                 p0 |= 1UL << (byte)SimdFeature.Bmi2;
+            }
+
+            if (Bmi2.X64.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.Bmi2_64;
             }
 
             if (Popcnt.IsSupported)
@@ -75,9 +89,19 @@ internal static class X8664Prober
                 p0 |= 1UL << (byte)SimdFeature.Popcnt;
             }
 
+            if (Popcnt.X64.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.Popcnt64;
+            }
+
             if (Lzcnt.IsSupported)
             {
                 p0 |= 1UL << (byte)SimdFeature.Lzcnt;
+            }
+
+            if (Lzcnt.X64.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.Lzcnt64;
             }
 
             if (System.Runtime.Intrinsics.X86.Aes.IsSupported)
@@ -118,6 +142,78 @@ internal static class X8664Prober
             if (Avx512Vbmi2.IsSupported)
             {
                 p0 |= 1UL << (byte)SimdFeature.Avx512Vbmi2;
+            }
+
+            // Width variants, gated on the runtime intrinsics so OS enablement
+            // (XCR0 state) is authoritative, matching the base-feature checks.
+            if (Avx512F.VL.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.Avx512FVL;
+            }
+
+            if (Avx512CD.VL.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.Avx512CDVL;
+            }
+
+            if (Avx512BW.VL.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.Avx512BWVL;
+            }
+
+            if (Avx512DQ.VL.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.Avx512DQVL;
+            }
+
+            if (Avx512Vbmi.VL.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.Avx512VbmiVL;
+            }
+
+            if (Avx512Vbmi2.VL.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.Avx512Vbmi2VL;
+            }
+
+            if (AvxVnniInt8.V512.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.AvxVnniInt8V512;
+            }
+
+            if (AvxVnniInt16.V512.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.AvxVnniInt16V512;
+            }
+
+            if (Gfni.V256.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.GfniV256;
+            }
+
+            if (Gfni.V512.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.GfniV512;
+            }
+
+            if (Pclmulqdq.V256.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.PclmulqdqV256;
+            }
+
+            if (Pclmulqdq.V512.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.PclmulqdqV512;
+            }
+
+            if (Avx10v1.V512.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.Avx10v1V512;
+            }
+
+            if (Avx10v2.V512.IsSupported)
+            {
+                p0 |= 1UL << (byte)SimdFeature.Avx10v2V512;
             }
 
             if (AvxVnni.IsSupported)
@@ -217,6 +313,78 @@ internal static class X8664Prober
         }
 
         return new FeatureBitmask256(p0, 0UL, 0UL, 0UL);
+    }
+
+    /// <summary>CPU identity diagnostics captured during probing (x86 only; empty elsewhere).</summary>
+    internal readonly record struct CpuDiagnostics(string VendorId, string Brand, SimdCpuHybridKind HybridKind, ulong Xcr0Mask);
+
+    private static readonly CpuDiagnostics s_diagnostics = CaptureDiagnostics();
+
+    /// <summary>Diagnostics captured once at type initialization.</summary>
+    internal static CpuDiagnostics Diagnostics => s_diagnostics;
+
+    private static CpuDiagnostics CaptureDiagnostics()
+    {
+        if (!X86Base.IsSupported)
+            return default;
+
+        (int maxBasicLeaf, int ebx0, int ecx0, int edx0) = X86Base.CpuId(0, 0);
+        uint maxBasic = (uint)maxBasicLeaf;
+
+        Span<byte> vendorBytes = stackalloc byte[12];
+        Unsafe.WriteUnaligned(ref vendorBytes[0], (uint)ebx0);
+        Unsafe.WriteUnaligned(ref vendorBytes[4], (uint)edx0);
+        Unsafe.WriteUnaligned(ref vendorBytes[8], (uint)ecx0);
+        string vendor = System.Text.Encoding.ASCII.GetString(vendorBytes);
+
+        string brand = string.Empty;
+        (int maxExtLeaf, _, _, _) = X86Base.CpuId(unchecked((int)0x80000000), 0);
+        if ((uint)maxExtLeaf >= 0x80000004u)
+        {
+            Span<byte> rawBrand = stackalloc byte[48];
+            for (uint leaf = 0; leaf < 3; leaf++)
+            {
+                (int eax, int ebx, int ecx, int edx) = X86Base.CpuId(unchecked((int)(0x80000002u + leaf)), 0);
+                int offset = (int)leaf * 16;
+                Unsafe.WriteUnaligned(ref rawBrand[offset], (uint)eax);
+                Unsafe.WriteUnaligned(ref rawBrand[offset + 4], (uint)ebx);
+                Unsafe.WriteUnaligned(ref rawBrand[offset + 8], (uint)ecx);
+                Unsafe.WriteUnaligned(ref rawBrand[offset + 12], (uint)edx);
+            }
+
+            int end = rawBrand.IndexOf((byte)0);
+            if (end < 0) end = rawBrand.Length;
+            int start = 0;
+            while (start < end && rawBrand[start] == (byte)' ') start++;
+            while (end > start && rawBrand[end - 1] == (byte)' ') end--;
+            if (end > start)
+                brand = System.Text.Encoding.ASCII.GetString(rawBrand.Slice(start, end - start));
+        }
+
+        SimdCpuHybridKind hybridKind = SimdCpuHybridKind.None;
+        if (maxBasic >= 0x1Au)
+        {
+            (int eax1A, _, _, _) = X86Base.CpuId(0x1A, 0);
+            byte coreType = (byte)((uint)eax1A >> 24);
+            if (coreType == (byte)SimdCpuHybridKind.EfficiencyCore)
+                hybridKind = SimdCpuHybridKind.EfficiencyCore;
+            else if (coreType == (byte)SimdCpuHybridKind.PerformanceCore)
+                hybridKind = SimdCpuHybridKind.PerformanceCore;
+        }
+
+        ulong xcr0Mask = 0;
+        if (maxBasic >= 1u)
+        {
+            (_, _, int ecx1, _) = X86Base.CpuId(1, 0);
+            bool osXsave = ((uint)ecx1 & (1u << 27)) != 0;
+            if (osXsave && maxBasic >= 0x0Du)
+            {
+                (int eax0D, _, _, int edx0D) = X86Base.CpuId(0x0D, 0);
+                xcr0Mask = ((ulong)(uint)edx0D << 32) | (uint)eax0D;
+            }
+        }
+
+        return new CpuDiagnostics(vendor, brand, hybridKind, xcr0Mask);
     }
 }
 

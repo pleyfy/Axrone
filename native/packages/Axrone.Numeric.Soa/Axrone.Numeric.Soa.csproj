@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>Axrone.Numeric.Soa</RootNamespace>
+    <AssemblyName>Axrone.Numeric.Soa</AssemblyName>
+    <Description>Typed SoA pose facade for the Axrone engine, built on the Axrone.Simd SoA substrate: SoaPoseBuffer, SoaMatrixPalette, allocation-free PoseLanes views and the per-thread scratch pool.</Description>
+  </PropertyGroup>
+
+  <PropertyGroup Label="AotCompatibility">
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsTrimmable>true</IsTrimmable>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <PropertyGroup Label="SuppressedRules">
+    <!-- CA1815: policy marker structs and view snapshots use default value equality — intentional -->
+    <NoWarn>$(NoWarn);CA1815</NoWarn>
+    <!-- CA1000: static members on generic types — intentional (FromBuffer factories, SIMD-style API) -->
+    <NoWarn>$(NoWarn);CA1000</NoWarn>
+    <!-- CA1034: C# 14 extension blocks are reported as nested types — intentional surface API -->
+    <NoWarn>$(NoWarn);CA1034</NoWarn>
+    <!-- CA2201: AlignedAlloc failure is a genuine out-of-memory condition -->
+    <NoWarn>$(NoWarn);CA2201</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup Label="PublicApi">
+    <InternalsVisibleTo Include="Axrone.Numeric.Soa.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Axrone.Numeric/Axrone.Numeric.csproj" />
+    <ProjectReference Include="../Axrone.Simd/Axrone.Simd.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="tests/**" />
+  </ItemGroup>
+
+</Project>

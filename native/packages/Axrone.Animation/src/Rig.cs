@@ -33,7 +33,8 @@ public sealed class Rig
     private readonly int[] _parents;
     private readonly int[] _evaluationOrder;
     private readonly int[] _rootIndices;
-    private readonly int[][] _children;
+    private readonly int[] _childIndices;
+    private readonly int[] _childOffsets;
     private readonly Dictionary<string, int> _nameToIndex;
     private readonly Dictionary<string, int>.AlternateLookup<ReadOnlySpan<char>> _spanLookup;
 
@@ -77,7 +78,8 @@ public sealed class Rig
             AnimationThrowHelper.ThrowValidation(AnimationErrorCode.ValidationInvalidArgument, $"Bone index {bone.Index} out of range.");
         }
 
-        return _children[bone.Index];
+        int start = _childOffsets[bone.Index];
+        return _childIndices.AsSpan(start, _childOffsets[bone.Index + 1] - start);
     }
 
     /// <summary>Validates and freezes a skeleton.</summary>
@@ -120,34 +122,48 @@ public sealed class Rig
             WriteRestPose(i, bone);
         }
 
-        _children = new int[BoneCount][];
+        // CSR child topology: offsets + one flat index array, so traversal walks
+        // one contiguous buffer instead of chasing a pointer per bone.
+        _childOffsets = new int[BoneCount + 1];
         var roots = new List<int>();
-        var childLists = new List<int>[BoneCount];
         for (int i = 0; i < BoneCount; i++)
         {
-            childLists[i] = new List<int>();
             if (_parents[i] == -1)
             {
                 roots.Add(i);
             }
-        }
-
-        for (int i = 0; i < BoneCount; i++)
-        {
-            int parent = _parents[i];
-            if (parent != -1)
+            else
             {
-                childLists[parent].Add(i);
+                _childOffsets[_parents[i] + 1]++;
             }
         }
 
         for (int i = 0; i < BoneCount; i++)
         {
-            _children[i] = childLists[i].ToArray();
+            _childOffsets[i + 1] += _childOffsets[i];
+        }
+
+        _childIndices = new int[_childOffsets[BoneCount]];
+        int[] cursor = ArrayPool<int>.Shared.Rent(BoneCount);
+        try
+        {
+            _childOffsets.AsSpan(0, BoneCount).CopyTo(cursor);
+            for (int i = 0; i < BoneCount; i++)
+            {
+                int parent = _parents[i];
+                if (parent != -1)
+                {
+                    _childIndices[cursor[parent]++] = i;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(cursor);
         }
 
         _rootIndices = roots.ToArray();
-        _evaluationOrder = BuildEvaluationOrder(_parents, _children, _rootIndices, _boneNames);
+        _evaluationOrder = BuildEvaluationOrder(_parents, _childOffsets, _childIndices, _rootIndices, _boneNames);
         InverseBindMatrices = BuildInverseBindMatrices(bones);
         _restWorldMatrices = BuildRestWorldMatrices();
     }
@@ -331,7 +347,7 @@ public sealed class Rig
     /// Parent-first order via iterative DFS with explicit stacks: no recursion depth
     /// risk, no closure allocations. Detects cycles and orphaned subtrees.
     /// </summary>
-    private static int[] BuildEvaluationOrder(int[] parents, int[][] children, int[] roots, string[] boneNames)
+    private static int[] BuildEvaluationOrder(int[] parents, int[] childOffsets, int[] childIndices, int[] roots, string[] boneNames)
     {
         int boneCount = parents.Length;
         var order = new int[boneCount];
@@ -355,9 +371,11 @@ public sealed class Rig
             while (depth >= 0)
             {
                 int current = stack[depth];
-                if (childCursor[current] < children[current].Length)
+                int next = childOffsets[current] + childCursor[current];
+                if (next < childOffsets[current + 1])
                 {
-                    int child = children[current][childCursor[current]++];
+                    int child = childIndices[next];
+                    childCursor[current]++;
                     if (state[child] == 1)
                     {
                         AnimationThrowHelper.ThrowRigCycleDetected(boneNames[child]);

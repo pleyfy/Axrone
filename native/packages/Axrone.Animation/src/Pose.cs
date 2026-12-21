@@ -1,5 +1,7 @@
 namespace Axrone.Animation;
 
+using Axrone.Numeric.Soa;
+
 /// <summary>
 /// Per-bone layer mask over a bitset. A default (null-backed) mask includes everything,
 /// so callers that do not mask pay nothing and cannot trip on uninitialized state.
@@ -10,6 +12,9 @@ public readonly record struct AnimationMask
 
     /// <summary>Bone count covered.</summary>
     public int BoneCount { get; }
+
+    /// <summary>Whether this mask has no backing bitset and therefore includes every bone.</summary>
+    public bool IsUnmasked => _bits is null;
 
     /// <summary>Creates a mask; optionally enables all bones.</summary>
     public AnimationMask(int boneCount, bool enableAll = true)
@@ -70,6 +75,26 @@ public readonly record struct AnimationMask
             _bits[word] &= ~mask;
         }
     }
+
+    /// <summary>Content equality over the backing bitset.</summary>
+    public bool Equals(AnimationMask other) =>
+        BoneCount == other.BoneCount &&
+        (_bits is null
+            ? other._bits is null
+            : other._bits is not null && _bits.AsSpan().SequenceEqual(other._bits));
+
+    /// <inheritdoc/>
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(BoneCount);
+        foreach (uint word in _bits ?? [])
+        {
+            hash.Add(word);
+        }
+
+        return hash.ToHashCode();
+    }
 }
 
 /// <summary>Named float channels (morph weights, custom curves) over a dense buffer.</summary>
@@ -78,15 +103,17 @@ public readonly record struct CurveStore
     private readonly float[] _values;
     private readonly CurveLayout _layout;
 
-    /// <summary>Channel count.</summary>
-    public int Count => _values.Length;
+    /// <summary>Channel count; a default store is empty.</summary>
+    public int Count => _values?.Length ?? 0;
 
-    /// <summary>Creates a store over a curve layout.</summary>
+    /// <summary>Whether the store has no channels.</summary>
+    public bool IsEmpty => _values is null || _values.Length == 0;
+
+    /// <summary>Creates a store over a curve layout; null maps to the empty layout.</summary>
     public CurveStore(CurveLayout? layout)
     {
-        ArgumentNullException.ThrowIfNull(layout);
-        _layout = layout;
-        _values = new float[layout.Count];
+        _layout = layout ?? CurveLayout.Empty;
+        _values = new float[_layout.Count];
     }
 
     /// <summary>Raw channel span.</summary>
@@ -97,7 +124,8 @@ public readonly record struct CurveStore
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public CurveHandle ResolveHandle(CurveId id)
     {
-        if (!_layout.TryGetSlot(id, out CurveHandle handle))
+        CurveLayout layout = _layout ?? CurveLayout.Empty;
+        if (!layout.TryGetSlot(id, out CurveHandle handle))
         {
             AnimationThrowHelper.ThrowCurveNotFound(id);
         }
@@ -107,12 +135,21 @@ public readonly record struct CurveStore
 
     /// <summary>Tries to resolve an id to a runtime slot.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool TryResolveHandle(CurveId id, out CurveHandle handle) => _layout.TryGetSlot(id, out handle);
+    public bool TryResolveHandle(CurveId id, out CurveHandle handle)
+    {
+        if (_layout is not null)
+        {
+            return _layout.TryGetSlot(id, out handle);
+        }
+
+        handle = CurveHandle.Invalid;
+        return false;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int RequireSlot(in CurveHandle handle)
     {
-        if ((uint)handle.Slot >= (uint)_values.Length)
+        if (_values is null || (uint)handle.Slot >= (uint)_values.Length)
         {
             AnimationThrowHelper.ThrowValidation(AnimationErrorCode.ValidationInvalidArgument, $"Curve slot {handle.Slot} out of range.");
         }
@@ -124,7 +161,8 @@ public readonly record struct CurveStore
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public float Read(CurveId id)
     {
-        if (!_layout.TryGetValue(id, out int offset))
+        CurveLayout layout = _layout ?? CurveLayout.Empty;
+        if (!layout.TryGetValue(id, out int offset))
         {
             AnimationThrowHelper.ThrowCurveNotFound(id);
         }
@@ -140,7 +178,8 @@ public readonly record struct CurveStore
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Write(CurveId id, float value)
     {
-        if (!_layout.TryGetValue(id, out int offset))
+        CurveLayout layout = _layout ?? CurveLayout.Empty;
+        if (!layout.TryGetValue(id, out int offset))
         {
             AnimationThrowHelper.ThrowCurveNotFound(id);
         }
@@ -152,9 +191,15 @@ public readonly record struct CurveStore
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Write(in CurveHandle handle, float value) => _values[RequireSlot(in handle)] = value;
 
-    /// <summary>Clears all channels.</summary>
+    /// <summary>Clears all channels; a default store is a no-op.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Clear() => Array.Clear(_values, 0, _values.Length);
+    public void Clear()
+    {
+        if (_values is not null)
+        {
+            Array.Clear(_values, 0, _values.Length);
+        }
+    }
 
     /// <summary>Copies channels, truncated to the shorter store.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -184,7 +229,6 @@ public sealed class AnimationFrame
     /// <summary>Creates a frame.</summary>
     public AnimationFrame(int boneCount, CurveLayout? curveLayout)
     {
-        ArgumentNullException.ThrowIfNull(curveLayout);
         if (boneCount <= 0)
         {
             AnimationThrowHelper.ThrowValidation(AnimationErrorCode.ValidationRigEmptyBones, "Frame requires at least one bone.");
@@ -225,11 +269,31 @@ public sealed class AnimationFrame
     public ReadOnlySpan<Vec3> ReadScales() =>
         MemoryMarshal.Cast<float, Vec3>(_poseBuffer.AsSpan(BoneCount * 7, BoneCount * 3));
 
+    /// <summary>All lanes as one allocation-free view over the backing buffer.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public PoseLanes GetLanes() => new(
+        _poseBuffer.AsSpan(0, BoneCount * 3),
+        _poseBuffer.AsSpan(BoneCount * 3, BoneCount * 4),
+        _poseBuffer.AsSpan(BoneCount * 7, BoneCount * 3),
+        Curves.AsSpan(),
+        BoneCount);
+
+    /// <summary>All lanes, read-only.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public ReadOnlyPoseLanes ReadLanes() => GetLanes().AsReadOnly();
+
     /// <summary>Deep-copies pose and curves.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void CopyFrom(AnimationFrame source)
     {
         ArgumentNullException.ThrowIfNull(source);
+        if (source.BoneCount != BoneCount)
+        {
+            AnimationThrowHelper.ThrowValidation(
+                AnimationErrorCode.ValidationClipMismatch,
+                $"CopyFrom bone count {source.BoneCount} does not match {BoneCount}.");
+        }
+
         source._poseBuffer.AsSpan().CopyTo(_poseBuffer.AsSpan());
         Curves.CopyFrom(source.Curves);
     }
@@ -250,43 +314,59 @@ public sealed class AnimationFrame
 /// </summary>
 public sealed class FrameArena
 {
-    private readonly AnimationFrame[] _pool;
+    private readonly int _boneCount;
+    private readonly CurveLayout _curveLayout;
+    private AnimationFrame[] _pool;
     private int _stackPointer;
 
-    /// <summary>Preallocates scratch frames.</summary>
+    /// <summary>Preallocates scratch frames; the pool grows on demand.</summary>
     public FrameArena(int boneCount, CurveLayout? curveLayout, int capacity = 32)
     {
-        ArgumentNullException.ThrowIfNull(curveLayout);
         if (capacity <= 0)
         {
-            AnimationThrowHelper.ThrowValidation(AnimationErrorCode.EvaluationDepthOverflow, "Arena capacity must be positive.");
+            AnimationThrowHelper.ThrowValidation(AnimationErrorCode.ValidationArenaCapacity, "Arena capacity must be positive.");
         }
 
+        _boneCount = boneCount;
+        _curveLayout = curveLayout ?? CurveLayout.Empty;
         _pool = new AnimationFrame[capacity];
         for (int i = 0; i < capacity; i++)
         {
-            _pool[i] = new AnimationFrame(boneCount, curveLayout);
+            _pool[i] = new AnimationFrame(boneCount, _curveLayout);
         }
 
         _stackPointer = 0;
     }
 
-    /// <summary>Rents the next scratch frame.</summary>
+    /// <summary>Rents the next scratch frame, growing the pool when a wide graph needs more.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public AnimationFrame Alloc()
     {
         if (_stackPointer >= _pool.Length)
         {
-            AnimationThrowHelper.ThrowEvaluation(AnimationErrorCode.EvaluationDepthOverflow, "FrameArena scratch frame exhausted.");
+            Grow(_stackPointer + 1);
         }
 
         return _pool[_stackPointer++];
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Grow(int required)
+    {
+        int oldLength = _pool.Length;
+        int newLength = Math.Max(required, oldLength * 2);
+        Array.Resize(ref _pool, newLength);
+        for (int i = oldLength; i < newLength; i++)
+        {
+            _pool[i] = new AnimationFrame(_boneCount, _curveLayout);
+        }
     }
 
     /// <summary>Returns the most recent frame.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Free()
     {
+        Debug.Assert(_stackPointer > 0, "FrameArena.Free called without a matching Alloc.");
         if (_stackPointer > 0)
         {
             _stackPointer--;

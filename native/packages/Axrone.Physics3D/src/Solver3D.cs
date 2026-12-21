@@ -205,16 +205,560 @@ public static class ContactSolver
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void SolveVelocityPass(BodyStore bodies, ShapeStore shapes, Span<Contact3D> contacts, int iterations)
+        => SolveVelocityPass(bodies, shapes, contacts, iterations, jobs: null, jobState: null);
+
+    /// <summary>Runs <paramref name="iterations"/> velocity sweeps, optionally parallelized across disjoint islands.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void SolveVelocityPass(
+        BodyStore bodies, ShapeStore shapes, Span<Contact3D> contacts, int iterations,
+        PhysicsJobSystem? jobs, Solver3DJobState? jobState)
     {
         ArgumentNullException.ThrowIfNull(bodies);
         ArgumentNullException.ThrowIfNull(shapes);
 
-        for (int iteration = 0; iteration < iterations; iteration++)
+        if (iterations <= 0 || contacts.IsEmpty)
+        {
+            return;
+        }
+
+        if (iterations == 1)
         {
             for (int i = 0; i < contacts.Length; i++)
             {
                 SolveContactVelocity(bodies, shapes, ref contacts[i]);
             }
+
+            return;
+        }
+
+        VelocityConstraint3D[] rented = System.Buffers.ArrayPool<VelocityConstraint3D>.Shared.Rent(contacts.Length);
+        try
+        {
+            int count = BuildVelocityConstraints(bodies, contacts, rented.AsSpan(0, contacts.Length));
+            Span<VelocityConstraint3D> constraints = rented.AsSpan(0, count);
+
+            if (jobs is not null && jobState is not null && count >= 128)
+            {
+                int slotCap = bodies.SlotCapacity;
+                int[] parent = System.Buffers.ArrayPool<int>.Shared.Rent(slotCap);
+                int[] rootToIsland = System.Buffers.ArrayPool<int>.Shared.Rent(slotCap);
+                int[] itemIsland = System.Buffers.ArrayPool<int>.Shared.Rent(count);
+                int[] islandOffsets = System.Buffers.ArrayPool<int>.Shared.Rent(count + 1);
+                int[] ordered = System.Buffers.ArrayPool<int>.Shared.Rent(count);
+                try
+                {
+                    InitUnionFind(parent, rootToIsland, slotCap);
+                    for (int i = 0; i < count; i++)
+                    {
+                        ref readonly VelocityConstraint3D c = ref constraints[i];
+                        if (c.InvMassA > 0.0f && c.InvMassB > 0.0f)
+                        {
+                            Union(parent, BodyStore.SlotOf(c.BodyA), BodyStore.SlotOf(c.BodyB));
+                        }
+                    }
+
+                    int islandCount = 0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        ref readonly VelocityConstraint3D c = ref constraints[i];
+                        int repSlot = c.InvMassA > 0.0f ? BodyStore.SlotOf(c.BodyA) : BodyStore.SlotOf(c.BodyB);
+                        int root = FindRoot(parent, repSlot);
+                        int isl = rootToIsland[root];
+                        if (isl < 0)
+                        {
+                            isl = islandCount++;
+                            rootToIsland[root] = isl;
+                            islandOffsets[isl] = 0;
+                        }
+
+                        itemIsland[i] = isl;
+                        islandOffsets[isl]++;
+                    }
+
+                    if (islandCount >= 2)
+                    {
+                        int running = 0;
+                        for (int isl = 0; isl < islandCount; isl++)
+                        {
+                            int len = islandOffsets[isl];
+                            islandOffsets[isl] = running;
+                            running += len;
+                        }
+                        islandOffsets[islandCount] = running;
+
+                        int[] cursor = System.Buffers.ArrayPool<int>.Shared.Rent(islandCount);
+                        try
+                        {
+                            Array.Copy(islandOffsets, cursor, islandCount);
+                            for (int i = 0; i < count; i++)
+                            {
+                                int isl = itemIsland[i];
+                                ordered[cursor[isl]++] = i;
+                            }
+                        }
+                        finally
+                        {
+                            System.Buffers.ArrayPool<int>.Shared.Return(cursor);
+                        }
+
+                        RunContactIslandsParallel(jobs, jobState, bodies, rented, islandOffsets, ordered, islandCount, iterations);
+
+                        WriteBackVelocityImpulses(contacts, constraints);
+                        return;
+                    }
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<int>.Shared.Return(parent);
+                    System.Buffers.ArrayPool<int>.Shared.Return(rootToIsland);
+                    System.Buffers.ArrayPool<int>.Shared.Return(itemIsland);
+                    System.Buffers.ArrayPool<int>.Shared.Return(islandOffsets);
+                    System.Buffers.ArrayPool<int>.Shared.Return(ordered);
+                }
+            }
+
+            for (int iteration = 0; iteration < iterations; iteration++)
+            {
+                for (int i = 0; i < constraints.Length; i++)
+                {
+                    SolveVelocityConstraint(bodies, ref constraints[i]);
+                }
+            }
+
+            WriteBackVelocityImpulses(contacts, constraints);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<VelocityConstraint3D>.Shared.Return(rented);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunContactIslandsParallel(
+        PhysicsJobSystem jobs, Solver3DJobState jobState,
+        BodyStore bodies, VelocityConstraint3D[] rented, int[] islandOffsets, int[] ordered,
+        int islandCount, int iterations)
+    {
+        int workers = Math.Min(jobs.WorkerCount, islandCount);
+        int nextIsland = -1;
+        System.Threading.Tasks.Parallel.For(0, workers, _ =>
+        {
+            while (true)
+            {
+                int isl = System.Threading.Interlocked.Increment(ref nextIsland);
+                if (isl >= islandCount)
+                {
+                    break;
+                }
+
+                int start = islandOffsets[isl];
+                int end = islandOffsets[isl + 1];
+                for (int iter = 0; iter < iterations; iter++)
+                {
+                    for (int k = start; k < end; k++)
+                    {
+                        SolveVelocityConstraint(bodies, ref rented[ordered[k]]);
+                    }
+                }
+            }
+        });
+    }
+
+    internal static void InitUnionFind(int[] parent, int[] rootToIsland, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            parent[i] = i;
+            rootToIsland[i] = -1;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int FindRoot(int[] parent, int x)
+    {
+        while (parent[x] != x)
+        {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+
+        return x;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void Union(int[] parent, int a, int b)
+    {
+        int ra = FindRoot(parent, a);
+        int rb = FindRoot(parent, b);
+        if (ra != rb)
+        {
+            parent[rb] = ra;
+        }
+    }
+
+    private struct VelocityPoint3D
+    {
+        public Vec3 Ra;
+        public Vec3 Rb;
+        public Vec3 AngNormalA;
+        public Vec3 AngNormalB;
+        public Vec3 AngTan1A;
+        public Vec3 AngTan1B;
+        public Vec3 AngTan2A;
+        public Vec3 AngTan2B;
+        public float NormalMass;
+        public float TangentMass1;
+        public float TangentMass2;
+        public float VelocityBias;
+        public float NormalImpulse;
+        public float TangentImpulse1;
+        public float TangentImpulse2;
+    }
+
+    private struct VelocityConstraint3D
+    {
+        public int ContactIndex;
+        public int SlotA;
+        public int SlotB;
+        public BodyId BodyA;
+        public BodyId BodyB;
+        public bool DynA;
+        public bool DynB;
+        public float InvMassA;
+        public float InvMassB;
+        public Vec3 Normal;
+        public Vec3 Tangent1;
+        public Vec3 Tangent2;
+        public float Friction;
+        public float SlideScale;
+        public float TangentSpeed;
+        public int PointCount;
+        public bool UseBlock;
+        public float K11;
+        public float K22;
+        public float K12;
+        public float InvDet;
+        public VelocityPoint3D P0;
+        public VelocityPoint3D P1;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int BuildVelocityConstraints(
+        BodyStore bodies,
+        Span<Contact3D> contacts,
+        Span<VelocityConstraint3D> constraints)
+    {
+        int count = 0;
+        for (int i = 0; i < contacts.Length; i++)
+        {
+            ref readonly Contact3D contact = ref contacts[i];
+            if (contact.IsSensor)
+            {
+                continue;
+            }
+
+            Manifold3D manifold = contact.Manifold;
+            if (manifold.Count <= 0)
+            {
+                continue;
+            }
+
+            ref readonly BodyState stateA = ref bodies.Slot(contact.BodyA);
+            ref readonly BodyState stateB = ref bodies.Slot(contact.BodyB);
+            bool dynA = (stateA.Flags & BodyFlags.Awake) != 0 && stateA.Type == BodyType.Dynamic;
+            bool dynB = (stateB.Flags & BodyFlags.Awake) != 0 && stateB.Type == BodyType.Dynamic;
+            float invMassA = dynA ? stateA.InverseMass : 0.0f;
+            float invMassB = dynB ? stateB.InverseMass : 0.0f;
+            float invMassSum = invMassA + invMassB;
+            Vec3 invIA = dynA ? stateA.InverseInertia : Vec3.Zero;
+            Vec3 invIB = dynB ? stateB.InverseInertia : Vec3.Zero;
+            Quat rotA = stateA.Rotation;
+            Quat rotB = stateB.Rotation;
+            Vec3 comA = stateA.Position + (rotA * stateA.LocalCenter);
+            Vec3 comB = stateB.Position + (rotB * stateB.LocalCenter);
+
+            Vec3 normal = manifold.Normal;
+            BuildTangents(normal, out Vec3 tangent1, out Vec3 tangent2);
+
+            float friction = contact.Tuning.Friction;
+            float dynFriction = contact.Tuning.DynamicFriction;
+            float slideScale = dynFriction > 0.0f && friction > 0.0f
+                ? MathF.Min(dynFriction / friction, 1.0f)
+                : 1.0f;
+
+            ref VelocityConstraint3D c = ref constraints[count++];
+            c.ContactIndex = i;
+            c.SlotA = BodyStore.SlotOf(contact.BodyA);
+            c.SlotB = BodyStore.SlotOf(contact.BodyB);
+            c.BodyA = contact.BodyA;
+            c.BodyB = contact.BodyB;
+            c.DynA = dynA;
+            c.DynB = dynB;
+            c.InvMassA = invMassA;
+            c.InvMassB = invMassB;
+            c.Normal = normal;
+            c.Tangent1 = tangent1;
+            c.Tangent2 = tangent2;
+            c.Friction = friction;
+            c.SlideScale = slideScale;
+            c.TangentSpeed = contact.Tuning.TangentSpeed;
+            c.PointCount = manifold.Count;
+            c.UseBlock = false;
+
+            c.P0 = BuildVelocityPoint(
+                manifold[0], comA, comB, normal, tangent1, tangent2,
+                invMassSum, invIA, invIB, rotA, rotB, dynA, dynB,
+                out Vec3 rnA0, out Vec3 rnB0);
+
+            if (manifold.Count == 2)
+            {
+                c.P1 = BuildVelocityPoint(
+                    manifold[1], comA, comB, normal, tangent1, tangent2,
+                    invMassSum, invIA, invIB, rotA, rotB, dynA, dynB,
+                    out Vec3 rnA1, out Vec3 rnB1);
+
+                float k11 = invMassSum
+                    + (dynA ? Vec3.Dot(rnA0, c.P0.AngNormalA) : 0.0f)
+                    + (dynB ? Vec3.Dot(rnB0, c.P0.AngNormalB) : 0.0f);
+                float k22 = invMassSum
+                    + (dynA ? Vec3.Dot(rnA1, c.P1.AngNormalA) : 0.0f)
+                    + (dynB ? Vec3.Dot(rnB1, c.P1.AngNormalB) : 0.0f);
+                float k12 = invMassSum
+                    + (dynA ? Vec3.Dot(rnA0, c.P1.AngNormalA) : 0.0f)
+                    + (dynB ? Vec3.Dot(rnB0, c.P1.AngNormalB) : 0.0f);
+                float det = (k11 * k22) - (k12 * k12);
+                if (det > 0.0f && k11 > 0.0f && k22 > 0.0f)
+                {
+                    c.UseBlock = true;
+                    c.K11 = k11;
+                    c.K22 = k22;
+                    c.K12 = k12;
+                    c.InvDet = 1.0f / det;
+                }
+            }
+        }
+
+        return count;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    private static VelocityPoint3D BuildVelocityPoint(
+        in ContactPoint3D point,
+        Vec3 comA, Vec3 comB,
+        Vec3 normal, Vec3 tangent1, Vec3 tangent2,
+        float invMassSum, Vec3 invIA, Vec3 invIB,
+        Quat rotA, Quat rotB, bool dynA, bool dynB,
+        out Vec3 rnA, out Vec3 rnB)
+    {
+        Vec3 rA = point.PositionA - comA;
+        Vec3 rB = point.PositionB - comB;
+        rnA = Vec3.Cross(rA, normal);
+        rnB = Vec3.Cross(rB, normal);
+        Vec3 angNormalA = dynA ? ApplyInverseInertia(rotA, invIA, rnA) : Vec3.Zero;
+        Vec3 angNormalB = dynB ? ApplyInverseInertia(rotB, invIB, rnB) : Vec3.Zero;
+        float kNormal = invMassSum
+            + (dynA ? Vec3.Dot(rnA, angNormalA) : 0.0f)
+            + (dynB ? Vec3.Dot(rnB, angNormalB) : 0.0f);
+
+        Vec3 rt1A = Vec3.Cross(rA, tangent1);
+        Vec3 rt1B = Vec3.Cross(rB, tangent1);
+        Vec3 angTan1A = dynA ? ApplyInverseInertia(rotA, invIA, rt1A) : Vec3.Zero;
+        Vec3 angTan1B = dynB ? ApplyInverseInertia(rotB, invIB, rt1B) : Vec3.Zero;
+        float kTan1 = invMassSum
+            + (dynA ? Vec3.Dot(rt1A, angTan1A) : 0.0f)
+            + (dynB ? Vec3.Dot(rt1B, angTan1B) : 0.0f);
+
+        Vec3 rt2A = Vec3.Cross(rA, tangent2);
+        Vec3 rt2B = Vec3.Cross(rB, tangent2);
+        Vec3 angTan2A = dynA ? ApplyInverseInertia(rotA, invIA, rt2A) : Vec3.Zero;
+        Vec3 angTan2B = dynB ? ApplyInverseInertia(rotB, invIB, rt2B) : Vec3.Zero;
+        float kTan2 = invMassSum
+            + (dynA ? Vec3.Dot(rt2A, angTan2A) : 0.0f)
+            + (dynB ? Vec3.Dot(rt2B, angTan2B) : 0.0f);
+
+        return new VelocityPoint3D
+        {
+            Ra = rA,
+            Rb = rB,
+            AngNormalA = angNormalA,
+            AngNormalB = angNormalB,
+            AngTan1A = angTan1A,
+            AngTan1B = angTan1B,
+            AngTan2A = angTan2A,
+            AngTan2B = angTan2B,
+            NormalMass = kNormal > 0.0f ? 1.0f / kNormal : 0.0f,
+            TangentMass1 = kTan1 > 0.0f ? 1.0f / kTan1 : 0.0f,
+            TangentMass2 = kTan2 > 0.0f ? 1.0f / kTan2 : 0.0f,
+            VelocityBias = point.VelocityBias,
+            NormalImpulse = point.NormalImpulse,
+            TangentImpulse1 = point.TangentImpulse1,
+            TangentImpulse2 = point.TangentImpulse2,
+        };
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void SolveVelocityConstraint(BodyStore bodies, ref VelocityConstraint3D c)
+    {
+        ref BodyState stateA = ref bodies.SlotByIndex(c.SlotA);
+        ref BodyState stateB = ref bodies.SlotByIndex(c.SlotB);
+
+        if (c.UseBlock)
+        {
+            SolveBlockNormalCached(ref stateA, ref stateB, ref c);
+        }
+        else
+        {
+            SolvePointNormalCached(ref stateA, ref stateB, ref c, ref c.P0);
+            if (c.PointCount == 2)
+            {
+                SolvePointNormalCached(ref stateA, ref stateB, ref c, ref c.P1);
+            }
+        }
+
+        SolvePointFrictionCached(ref stateA, ref stateB, ref c, ref c.P0);
+        if (c.PointCount == 2)
+        {
+            SolvePointFrictionCached(ref stateA, ref stateB, ref c, ref c.P1);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void SolvePointNormalCached(
+        ref BodyState stateA, ref BodyState stateB,
+        ref VelocityConstraint3D c, ref VelocityPoint3D p)
+    {
+        Vec3 vA = stateA.LinearVelocity + Vec3.Cross(stateA.AngularVelocity, p.Ra);
+        Vec3 vB = stateB.LinearVelocity + Vec3.Cross(stateB.AngularVelocity, p.Rb);
+        float vn = Vec3.Dot(c.Normal, vA - vB);
+        float lambda = p.NormalMass * (-(vn - p.VelocityBias));
+        float newImpulse = MathF.Max(p.NormalImpulse + lambda, 0.0f);
+        float delta = newImpulse - p.NormalImpulse;
+        p.NormalImpulse = newImpulse;
+        ApplyPrecomputedImpulse(ref stateA, ref stateB, c.DynA, c.DynB, c.InvMassA, c.InvMassB, c.Normal, p.AngNormalA, p.AngNormalB, delta);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void SolveBlockNormalCached(
+        ref BodyState stateA, ref BodyState stateB,
+        ref VelocityConstraint3D c)
+    {
+        Vec3 vA0 = stateA.LinearVelocity + Vec3.Cross(stateA.AngularVelocity, c.P0.Ra);
+        Vec3 vB0 = stateB.LinearVelocity + Vec3.Cross(stateB.AngularVelocity, c.P0.Rb);
+        Vec3 vA1 = stateA.LinearVelocity + Vec3.Cross(stateA.AngularVelocity, c.P1.Ra);
+        Vec3 vB1 = stateB.LinearVelocity + Vec3.Cross(stateB.AngularVelocity, c.P1.Rb);
+
+        float a1 = c.P0.NormalImpulse;
+        float a2 = c.P1.NormalImpulse;
+        float b1 = Vec3.Dot(c.Normal, vA0 - vB0) - c.P0.VelocityBias - ((c.K11 * a1) + (c.K12 * a2));
+        float b2 = Vec3.Dot(c.Normal, vA1 - vB1) - c.P1.VelocityBias - ((c.K12 * a1) + (c.K22 * a2));
+
+        float x1 = -((c.K22 * b1) - (c.K12 * b2)) * c.InvDet;
+        float x2 = -((c.K11 * b2) - (c.K12 * b1)) * c.InvDet;
+        if (x1 >= 0.0f && x2 >= 0.0f)
+        {
+            ApplyPrecomputedImpulse(ref stateA, ref stateB, c.DynA, c.DynB, c.InvMassA, c.InvMassB, c.Normal, c.P0.AngNormalA, c.P0.AngNormalB, x1 - a1);
+            ApplyPrecomputedImpulse(ref stateA, ref stateB, c.DynA, c.DynB, c.InvMassA, c.InvMassB, c.Normal, c.P1.AngNormalA, c.P1.AngNormalB, x2 - a2);
+            c.P0.NormalImpulse = x1;
+            c.P1.NormalImpulse = x2;
+            return;
+        }
+
+        x1 = -b1 / c.K11;
+        float vn2 = (c.K12 * x1) + b2;
+        if (x1 >= 0.0f && vn2 >= 0.0f)
+        {
+            ApplyPrecomputedImpulse(ref stateA, ref stateB, c.DynA, c.DynB, c.InvMassA, c.InvMassB, c.Normal, c.P0.AngNormalA, c.P0.AngNormalB, x1 - a1);
+            ApplyPrecomputedImpulse(ref stateA, ref stateB, c.DynA, c.DynB, c.InvMassA, c.InvMassB, c.Normal, c.P1.AngNormalA, c.P1.AngNormalB, -a2);
+            c.P0.NormalImpulse = x1;
+            c.P1.NormalImpulse = 0.0f;
+            return;
+        }
+
+        x2 = -b2 / c.K22;
+        float vn1 = (c.K12 * x2) + b1;
+        if (x2 >= 0.0f && vn1 >= 0.0f)
+        {
+            ApplyPrecomputedImpulse(ref stateA, ref stateB, c.DynA, c.DynB, c.InvMassA, c.InvMassB, c.Normal, c.P0.AngNormalA, c.P0.AngNormalB, -a1);
+            ApplyPrecomputedImpulse(ref stateA, ref stateB, c.DynA, c.DynB, c.InvMassA, c.InvMassB, c.Normal, c.P1.AngNormalA, c.P1.AngNormalB, x2 - a2);
+            c.P0.NormalImpulse = 0.0f;
+            c.P1.NormalImpulse = x2;
+            return;
+        }
+
+        if (b1 >= 0.0f && b2 >= 0.0f)
+        {
+            ApplyPrecomputedImpulse(ref stateA, ref stateB, c.DynA, c.DynB, c.InvMassA, c.InvMassB, c.Normal, c.P0.AngNormalA, c.P0.AngNormalB, -a1);
+            ApplyPrecomputedImpulse(ref stateA, ref stateB, c.DynA, c.DynB, c.InvMassA, c.InvMassB, c.Normal, c.P1.AngNormalA, c.P1.AngNormalB, -a2);
+            c.P0.NormalImpulse = 0.0f;
+            c.P1.NormalImpulse = 0.0f;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void SolvePointFrictionCached(
+        ref BodyState stateA, ref BodyState stateB,
+        ref VelocityConstraint3D c, ref VelocityPoint3D p)
+    {
+        float maxFriction = c.Friction * p.NormalImpulse;
+
+        Vec3 vA = stateA.LinearVelocity + Vec3.Cross(stateA.AngularVelocity, p.Ra);
+        Vec3 vB = stateB.LinearVelocity + Vec3.Cross(stateB.AngularVelocity, p.Rb);
+        float vt1 = Vec3.Dot(c.Tangent1, vA - vB) + c.TangentSpeed;
+        float newImpulse1 = Math.Clamp(p.TangentImpulse1 - (p.TangentMass1 * vt1 * c.SlideScale), -maxFriction, maxFriction);
+        float delta1 = newImpulse1 - p.TangentImpulse1;
+        p.TangentImpulse1 = newImpulse1;
+        ApplyPrecomputedImpulse(ref stateA, ref stateB, c.DynA, c.DynB, c.InvMassA, c.InvMassB, c.Tangent1, p.AngTan1A, p.AngTan1B, delta1);
+
+        vA = stateA.LinearVelocity + Vec3.Cross(stateA.AngularVelocity, p.Ra);
+        vB = stateB.LinearVelocity + Vec3.Cross(stateB.AngularVelocity, p.Rb);
+        float vt2 = Vec3.Dot(c.Tangent2, vA - vB);
+        float newImpulse2 = Math.Clamp(p.TangentImpulse2 - (p.TangentMass2 * vt2 * c.SlideScale), -maxFriction, maxFriction);
+        float delta2 = newImpulse2 - p.TangentImpulse2;
+        p.TangentImpulse2 = newImpulse2;
+        ApplyPrecomputedImpulse(ref stateA, ref stateB, c.DynA, c.DynB, c.InvMassA, c.InvMassB, c.Tangent2, p.AngTan2A, p.AngTan2B, delta2);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void ApplyPrecomputedImpulse(
+        ref BodyState stateA, ref BodyState stateB,
+        bool dynA, bool dynB, float invMassA, float invMassB,
+        Vec3 axis, Vec3 angA, Vec3 angB, float delta)
+    {
+        if (dynA)
+        {
+            stateA.LinearVelocity += axis * (delta * invMassA);
+            stateA.AngularVelocity += angA * delta;
+        }
+
+        if (dynB)
+        {
+            stateB.LinearVelocity -= axis * (delta * invMassB);
+            stateB.AngularVelocity -= angB * delta;
+        }
+    }
+
+    private static void WriteBackVelocityImpulses(Span<Contact3D> contacts, Span<VelocityConstraint3D> constraints)
+    {
+        for (int i = 0; i < constraints.Length; i++)
+        {
+            ref readonly VelocityConstraint3D c = ref constraints[i];
+            Manifold3D manifold = contacts[c.ContactIndex].Manifold;
+            ContactPoint3D p0 = manifold[0];
+            p0.NormalImpulse = c.P0.NormalImpulse;
+            p0.TangentImpulse1 = c.P0.TangentImpulse1;
+            p0.TangentImpulse2 = c.P0.TangentImpulse2;
+            manifold.SetPoint(0, p0);
+
+            if (c.PointCount == 2)
+            {
+                ContactPoint3D p1 = manifold[1];
+                p1.NormalImpulse = c.P1.NormalImpulse;
+                p1.TangentImpulse1 = c.P1.TangentImpulse1;
+                p1.TangentImpulse2 = c.P1.TangentImpulse2;
+                manifold.SetPoint(1, p1);
+            }
+
+            contacts[c.ContactIndex].Manifold = manifold;
         }
     }
 

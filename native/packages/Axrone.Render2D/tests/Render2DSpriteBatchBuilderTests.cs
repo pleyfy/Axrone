@@ -359,6 +359,73 @@ public sealed class Render2DSpriteBatchBuilderTests
         result.Indices16.Length.Should().Be(0);
     }
 
+    [Fact]
+    public void BuildUnchecked_MatchesValidatedBuild_IncludingRotatedAndSlicedSprites()
+    {
+        var checkedBuilder = new Render2DSpriteBatchBuilder(new Render2DSpriteBatchBuilderOptions { MaxBatchQuads = 10 });
+        var uncheckedBuilder = new Render2DSpriteBatchBuilder(new Render2DSpriteBatchBuilderOptions
+        {
+            MaxBatchQuads = 10,
+            ValidateInputs = false,
+        });
+
+        Render2DSpriteSlice slice = new(
+            new Vec2(32.0f, 32.0f),
+            new Render2DBorder(4.0f, 4.0f, 4.0f, 4.0f));
+        Mat4 rotated = Mat4.CreateTranslation(12.0f, -5.0f, 0.0f) * Mat4.CreateRotationZ(0.65f);
+
+        Render2DSpriteSubmission[] submissions =
+        [
+            Submission(Render2DSpriteSource.Texture(1), new Vec2(10.0f, 20.0f), worldMatrix: rotated),
+            Submission(Render2DSpriteSource.Texture(1), new Vec2(64.0f, 48.0f), hasSlice: true, slice: slice),
+            Submission(Render2DSpriteSource.Texture(2), new Vec2(8.0f, 8.0f), visible: false),
+            Submission(Render2DSpriteSource.Texture(2), new Vec2(16.0f, 16.0f), flipX: true, flipY: true),
+        ];
+
+        Render2DSpriteBatchBuildResult expected = checkedBuilder.Build(submissions);
+        byte[] expectedBytes = expected.VertexData.ToArray();
+        ushort[] expectedIndices = expected.Indices16.ToArray();
+        Render2DBatchRange[] expectedBatches = expected.Batches.ToArray();
+
+        Render2DSpriteBatchBuildResult viaUncheckedMethod = checkedBuilder.BuildUnchecked(submissions);
+        viaUncheckedMethod.VertexData.ToArray().Should().Equal(expectedBytes);
+        viaUncheckedMethod.Indices16.ToArray().Should().Equal(expectedIndices);
+        viaUncheckedMethod.Batches.ToArray().Should().Equal(expectedBatches);
+
+        Render2DSpriteBatchBuildResult viaOption = uncheckedBuilder.Build(submissions);
+        viaOption.VertexData.ToArray().Should().Equal(expectedBytes);
+        viaOption.Indices16.ToArray().Should().Equal(expectedIndices);
+        viaOption.Batches.ToArray().Should().Equal(expectedBatches);
+    }
+
+    [Fact]
+    public void Build_RotatedWorldMatrix_MatchesVec3Transform()
+    {
+        var builder = new Render2DSpriteBatchBuilder();
+        Mat4 world = Mat4.CreateTranslation(100.0f, 50.0f, 0.0f) * Mat4.CreateRotationZ(1.1f);
+        Render2DSpriteSubmission[] submissions =
+        [
+            Submission(Render2DSpriteSource.Texture(1), new Vec2(20.0f, 10.0f), anchor: Vec2.Zero, worldMatrix: world),
+        ];
+
+        Render2DSpriteBatchBuildResult result = builder.Build(submissions);
+
+        Vec3[] expectedCorners =
+        [
+            Vec3.Transform(new Vec3(0.0f, 0.0f, 0.0f), world),
+            Vec3.Transform(new Vec3(20.0f, 0.0f, 0.0f), world),
+            Vec3.Transform(new Vec3(20.0f, 10.0f, 0.0f), world),
+            Vec3.Transform(new Vec3(0.0f, 10.0f, 0.0f), world),
+        ];
+
+        for (int i = 0; i < 4; i++)
+        {
+            Render2DSpriteVertex actual = ReadVertex(in result, i);
+            actual.X.Should().BeApproximately(expectedCorners[i].X, 1e-5f);
+            actual.Y.Should().BeApproximately(expectedCorners[i].Y, 1e-5f);
+        }
+    }
+
     private static Render2DSpriteSubmission Submission(
         Render2DSpriteSource source,
         Vec2 size,

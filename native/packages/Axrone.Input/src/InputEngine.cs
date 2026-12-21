@@ -18,10 +18,7 @@ public sealed partial class InputEngine<TSchema> : IDisposable where TSchema : u
     private readonly Dictionary<
         Action<InputActionCallbackContext<TSchema>>,
         List<Axrone.Event.Hub.SubscriptionToken>> _tokens = new();
-    private readonly Axrone.Event.Hub.EventHub<
-        InputActionCallbackContext<TSchema>,
-        Axrone.Utility.Backoff.SpinPolicies.AdaptiveSpinBackoff,
-        Axrone.Event.Hub.NullMetricsSink> _hub;
+    private readonly Axrone.Event.Hub.EventHub<InputActionCallbackContext<TSchema>> _hub;
     private readonly ConsumedControls _consumed = new();
     private readonly List<InputTextEntry> _text = new();
     private InputSnapshot _snapshot;
@@ -40,10 +37,7 @@ public sealed partial class InputEngine<TSchema> : IDisposable where TSchema : u
         _buttonDefs = new InputButtonActionDefinition?[_actionCount];
         _axisDefs = new InputAxisActionDefinition?[_actionCount];
         _vectorDefs = new InputVector2ActionDefinition?[_actionCount];
-        _hub = new Axrone.Event.Hub.EventHub<
-            InputActionCallbackContext<TSchema>,
-            Axrone.Utility.Backoff.SpinPolicies.AdaptiveSpinBackoff,
-            Axrone.Event.Hub.NullMetricsSink>(new Axrone.Event.Hub.EventHubOptions
+        _hub = new Axrone.Event.Hub.EventHub<InputActionCallbackContext<TSchema>>(new Axrone.Event.Hub.EventHubOptions
             {
                 MaxSubscribers = 32,
                 WaiterPoolCapacity = 8,

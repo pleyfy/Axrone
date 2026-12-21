@@ -1,5 +1,7 @@
 namespace Axrone.Audio;
 
+using Axrone.Simd;
+
 /// <summary>
 /// Container families recognised by clip ingest. Compressed families are
 /// sniffed only: sample extraction is delegated to a registered
@@ -613,12 +615,28 @@ public static class AudioContainerInspector
             return true;
         }
 
-        for (int i = 0; i + 1 < payload.Length && i < 16384; i++)
+        int limit = Math.Min(payload.Length - 1, 16384);
+        if (limit <= 0)
         {
-            if (payload[i] == 0xFF && (payload[i + 1] & 0xE0U) == 0xE0U)
+            return false;
+        }
+
+        int offset = 0;
+        while (offset < limit)
+        {
+            int found = SimdBytes.IndexOf(payload.Slice(offset, limit - offset), (byte)0xFF);
+            if (found < 0)
+            {
+                return false;
+            }
+
+            int i = offset + found;
+            if ((payload[i + 1] & 0xE0U) == 0xE0U)
             {
                 return true;
             }
+
+            offset = i + 1;
         }
 
         return false;

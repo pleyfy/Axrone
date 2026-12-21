@@ -213,7 +213,7 @@ public static class SceneGltfShaderProperties
             names.Add(property.Name);
         }
 
-        SceneGltfShadersV2.AppendKnownProperties(names);
+        SceneGltfModelShaders.AppendKnownProperties(names);
 
         return names.ToFrozenSet(StringComparer.Ordinal);
     }

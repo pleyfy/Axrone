@@ -103,6 +103,7 @@ internal sealed class SceneTransform3DStore
     }
 
     /// <summary>Rebuilds dirty local/world matrices in hierarchy order.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void UpdateWorldMatrices()
     {
         int capacity = _entities.Capacity;
@@ -117,12 +118,15 @@ internal sealed class SceneTransform3DStore
                 continue;
             }
 
-            UpdateRecursive(slot, in identity, in identityRotation, parentChanged: false);
+            UpdateRecursive(slot, isRoot: true, record.FirstChild, in identity, in identityRotation, parentChanged: false);
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void UpdateRecursive(
         int slot,
+        bool isRoot,
+        int firstChild,
         in Mat4 parentWorld,
         in Quat parentRotation,
         bool parentChanged)
@@ -138,8 +142,7 @@ internal sealed class SceneTransform3DStore
         bool worldChanged = false;
         if (transform.IsWorldDirty || parentChanged || localChanged)
         {
-            int parent = _entities.RecordAt(slot).Parent;
-            if (parent < 0)
+            if (isRoot)
             {
                 _worldMatrices[slot] = _localMatrices[slot];
             }
@@ -152,16 +155,15 @@ internal sealed class SceneTransform3DStore
             worldChanged = true;
         }
 
-        bool rotationChanged = worldChanged;
         Quat worldRotation = _worldRotations[slot];
-        if (rotationChanged)
+        if (worldChanged)
         {
-            worldRotation = Quat.Multiply(transform.Rotation, parentRotation);
+            worldRotation = isRoot ? transform.Rotation : Quat.Multiply(transform.Rotation, parentRotation);
             _worldRotations[slot] = worldRotation;
         }
 
         bool childParentChanged = parentChanged || worldChanged;
-        int child = _entities.RecordAt(slot).FirstChild;
+        int child = firstChild;
         while (child >= 0)
         {
             ref SceneEntityRecord childRecord = ref _entities.RecordAt(child);
@@ -170,6 +172,8 @@ internal sealed class SceneTransform3DStore
             {
                 UpdateRecursive(
                     child,
+                    isRoot: false,
+                    childRecord.FirstChild,
                     in _worldMatrices[slot],
                     in worldRotation,
                     childParentChanged);

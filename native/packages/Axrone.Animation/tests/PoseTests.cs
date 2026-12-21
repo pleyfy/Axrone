@@ -63,16 +63,17 @@ public class PoseTests
     }
 
     [Fact]
-    public void Arena_RentsLifoWithinCapacity()
+    public void Arena_RentsLifoAndGrowsBeyondInitialCapacity()
     {
         var arena = new FrameArena(2, Layout(), capacity: 2);
         AnimationFrame first = arena.Alloc();
         AnimationFrame second = arena.Alloc();
-        Action overflow = () => arena.Alloc();
-        overflow.Should().Throw<EvaluationException>();
+        AnimationFrame third = arena.Alloc();
+        third.Should().NotBeSameAs(first);
+        third.Should().NotBeSameAs(second);
 
         arena.Free();
-        arena.Alloc().Should().BeSameAs(second);
+        arena.Alloc().Should().BeSameAs(third);
         first.Should().NotBeSameAs(second);
 
         arena.Reset();

@@ -8,7 +8,6 @@ using System.Diagnostics.Tracing;
 /// <remarks>
 /// Cold paths only — fault, state transition, stale drop. Per-slice events would reintroduce the
 /// per-item telemetry tax; slices are counted in <see cref="BatchingTelemetry"/>, not traced.
-/// Follows the house precedent <c>Axrone.Utility.Backoff.BackoffDiagnosticsEventSource</c>.
 /// </remarks>
 [EventSource(Name = "Axrone-Batching")]
 public sealed class BatchingEventSource : EventSource

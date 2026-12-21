@@ -91,7 +91,7 @@ public sealed class UiLayoutEngine<TPolicy> : IUiLayoutEngine
             UiThrowHelper.ThrowLayoutCycle(id);
         }
 
-        if (_cache.TryGetComplete(key, out UiMeasureResult cached))
+        if (_cache.TryGetComplete(key, in constraints, out UiMeasureResult cached))
         {
             return cached;
         }
@@ -169,7 +169,7 @@ public sealed class UiLayoutEngine<TPolicy> : IUiLayoutEngine
         height = ClampDimension(height, style.MinHeight, style.MaxHeight, constraints.MinHeight, constraints.MaxHeight);
 
         UiMeasureResult result = new(new UiSize(width, height), measured.Baseline, measured.HasBaseline);
-        _cache.Store(key, in result);
+        _cache.Store(key, in constraints, in result);
         _depth--;
         return result;
     }
@@ -555,7 +555,6 @@ public sealed class UiLayoutEngine<TPolicy> : IUiLayoutEngine
 
     private void RemeasureTight(IUiLayoutTree tree, UiNodeId id, IUiLayoutNode layoutNode, in Rect bounds)
     {
-        _cache.Clear();
         MeasureNode(
             tree,
             id,

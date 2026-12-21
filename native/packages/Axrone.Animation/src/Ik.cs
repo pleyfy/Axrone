@@ -106,7 +106,15 @@ public static class IkSolvers
             AnimationTelemetry.RecordIkIterations(iterations);
         }
 
-        WriteBackRotations(rig, frame, worldT, worldR, worldS, chainBoneIndices, scratchPositions, w);
+        int[] stack = ArrayPool<int>.Shared.Rent(rig.BoneCount);
+        try
+        {
+            WriteBackRotations(rig, frame, worldT, worldR, worldS, chainBoneIndices, scratchPositions, w, stack.AsSpan(0, rig.BoneCount));
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(stack);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -134,17 +142,15 @@ public static class IkSolvers
         Span<Vec3> worldS,
         ReadOnlySpan<int> chain,
         ReadOnlySpan<Vec3> solved,
-        float weight)
+        float weight,
+        Span<int> stack)
     {
         Span<Quat> localR = frame.GetRotations();
+        ReadOnlySpan<Vec3> locT = frame.ReadTranslations();
+        ReadOnlySpan<Vec3> locS = frame.ReadScales();
 
         for (int i = 0; i < chain.Length - 1; i++)
         {
-            // Each correction changes the world transform of every descendant, so
-            // refresh before reading the next joint's current direction and parent
-            // world rotation. Stale buffers leave diagonal multi-joint targets short.
-            BlendingKernels.ForwardKinematics(rig, frame, worldT, worldR, worldS);
-
             int bone = chain[i];
             Vec3 currentDir = worldT[chain[i + 1]] - worldT[bone];
             Vec3 targetDir = solved[i + 1] - solved[i];
@@ -160,6 +166,10 @@ public static class IkSolvers
             Quat newLocal = FastMath.Normalize(
                 FastMath.Multiply(FastMath.Multiply(FastMath.Invert(parentWorld), correction), FastMath.Multiply(parentWorld, localR[bone])));
             localR[bone] = weight >= 1.0f ? newLocal : FastMath.Slerp(localR[bone], newLocal, weight);
+
+            // Only the rotated joint's subtree changed: O(subtree) instead of
+            // a full ForwardKinematics pass over every bone for each joint.
+            RefreshSubtree(rig, bone, locT, localR, locS, worldT, worldR, worldS, stack);
         }
     }
 

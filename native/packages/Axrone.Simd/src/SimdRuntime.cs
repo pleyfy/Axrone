@@ -231,6 +231,12 @@ public static class SimdRuntime
         SimdRegisterWidth width = TopologyClassifier.ResolveMaxRegisterWidth(mask);
         SimdAlignment alignment = TopologyClassifier.ResolveAlignment(width);
 
+        if (arch is SimdArchitecture.X86 or SimdArchitecture.X64)
+        {
+            X8664Prober.CpuDiagnostics diagnostics = X8664Prober.Diagnostics;
+            return new SimdCapabilities(mask, arch, level, width, alignment, diagnostics.VendorId, diagnostics.Brand, diagnostics.HybridKind, diagnostics.Xcr0Mask);
+        }
+
         return new SimdCapabilities(mask, arch, level, width, alignment);
     }
 

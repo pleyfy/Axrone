@@ -20,6 +20,12 @@ public interface IReadOnlyRect<TSelf>
     bool Intersects(TSelf other);
 }
 
+/// <remarks>
+/// Fields are intentionally public and mutable (interop ergonomics, matching
+/// <c>System.Numerics</c>). Do not mutate an instance while it is used as a
+/// hash-based collection key: <see cref="GetHashCode"/> reflects the current
+/// field values.
+/// </remarks>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct Rect :
     IEquatable<Rect>,
@@ -265,7 +271,7 @@ public struct Rect :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static bool operator ==(Rect left, Rect right)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             ref float l = ref Unsafe.AsRef(in left.X);
             ref float r = ref Unsafe.AsRef(in right.X);

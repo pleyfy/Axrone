@@ -7,6 +7,13 @@ public sealed record Render2DSpriteBatchBuilderOptions
 {
     /// <summary>Gets the maximum quads accepted by one batch range.</summary>
     public int MaxBatchQuads { get; init; } = 2048;
+
+    /// <summary>
+    /// Gets whether <see cref="Render2DSpriteBatchBuilder.Build"/> and
+    /// <see cref="Render2DSpriteBatchBuilder.TryBuild"/> validate submissions before writing buffers.
+    /// Set to <c>false</c> for trusted engine-internal callers.
+    /// </summary>
+    public bool ValidateInputs { get; init; } = true;
 }
 
 /// <summary>
@@ -83,6 +90,7 @@ public sealed class Render2DSpriteBatchBuilder
     private const float MinQuadExtent = 1e-6f;
 
     private readonly int _maxBatchQuads;
+    private readonly bool _validateInputs;
     private readonly float[] _xEdges = new float[4];
     private readonly float[] _yEdges = new float[4];
     private readonly float[] _uEdges = new float[4];
@@ -91,6 +99,8 @@ public sealed class Render2DSpriteBatchBuilder
     private ushort[] _indices16 = GC.AllocateArray<ushort>(InitialBufferBytes, pinned: true);
     private uint[] _indices32 = GC.AllocateArray<uint>(InitialBufferBytes, pinned: true);
     private Render2DBatchRange[] _batches = new Render2DBatchRange[8];
+    private int _populatedIndices16Quads;
+    private int _populatedIndices32Quads;
     private int _vertexByteLength;
     private int _indexCount;
     private int _batchCount;
@@ -105,6 +115,7 @@ public sealed class Render2DSpriteBatchBuilder
         }
 
         _maxBatchQuads = options.MaxBatchQuads;
+        _validateInputs = options.ValidateInputs;
     }
 
     /// <summary>Gets the vertex byte stride.</summary>
@@ -127,11 +138,21 @@ public sealed class Render2DSpriteBatchBuilder
     /// <summary>Builds a batch result, throwing <see cref="Render2DValidationException"/> on invalid input.</summary>
     public Render2DSpriteBatchBuildResult Build(ReadOnlySpan<Render2DSpriteSubmission> submissions)
     {
-        if (!TryBuildCore(submissions, out Render2DSpriteBatchBuildResult result, out Render2DValidationErrorCode error))
+        if (!TryBuildCore(submissions, validate: _validateInputs, out Render2DSpriteBatchBuildResult result, out Render2DValidationErrorCode error))
         {
             Render2DThrowHelper.ThrowValidation(error);
         }
 
+        return result;
+    }
+
+    /// <summary>
+    /// Builds a batch result without running input validation. Intended for trusted engine-internal callers
+    /// that guarantee finite transforms, sizes, UVs, colors, clips, slices and masks.
+    /// </summary>
+    public Render2DSpriteBatchBuildResult BuildUnchecked(ReadOnlySpan<Render2DSpriteSubmission> submissions)
+    {
+        TryBuildCore(submissions, validate: false, out Render2DSpriteBatchBuildResult result, out _);
         return result;
     }
 
@@ -140,46 +161,59 @@ public sealed class Render2DSpriteBatchBuilder
         ReadOnlySpan<Render2DSpriteSubmission> submissions,
         out Render2DSpriteBatchBuildResult result,
         out Render2DValidationErrorCode error) =>
-        TryBuildCore(submissions, out result, out error);
+        TryBuildCore(submissions, validate: _validateInputs, out result, out error);
 
     private bool TryBuildCore(
         ReadOnlySpan<Render2DSpriteSubmission> submissions,
+        bool validate,
         out Render2DSpriteBatchBuildResult result,
         out Render2DValidationErrorCode error)
     {
         Reset();
-        error = ValidateAll(submissions, out int spriteCount, out int quadCount);
-        if (error != Render2DValidationErrorCode.None)
+        if (submissions.IsEmpty)
         {
-            result = default;
-            return false;
+            error = Render2DValidationErrorCode.None;
+            result = EmptyResult();
+            return true;
         }
 
-        if (spriteCount == 0)
+        int spriteCount;
+        int quadCount;
+        if (validate)
         {
-            result = new Render2DSpriteBatchBuildResult(
-                ReadOnlySpan<byte>.Empty,
-                ReadOnlySpan<ushort>.Empty,
-                ReadOnlySpan<uint>.Empty,
-                ReadOnlySpan<Render2DBatchRange>.Empty,
-                0,
-                0,
-                0,
-                0,
-                false);
-            return true;
+            error = ValidateAll(submissions, out spriteCount, out quadCount);
+            if (error != Render2DValidationErrorCode.None)
+            {
+                result = default;
+                return false;
+            }
+
+            if (spriteCount == 0)
+            {
+                result = EmptyResult();
+                return true;
+            }
+
+            int validatedVertices = quadCount * Render2DSpriteShaderContract.VerticesPerQuad;
+            EnsureVertexCapacity(validatedVertices);
+            WriteSubmissionsCore(submissions, dynamicCapacity: false, out spriteCount, out quadCount);
+        }
+        else
+        {
+            error = Render2DValidationErrorCode.None;
+            EnsureVertexCapacity(submissions.Length * Render2DSpriteShaderContract.VerticesPerQuad);
+            WriteSubmissionsCore(submissions, dynamicCapacity: true, out spriteCount, out quadCount);
+            if (spriteCount == 0)
+            {
+                result = EmptyResult();
+                return true;
+            }
         }
 
         int vertexCount = quadCount * Render2DSpriteShaderContract.VerticesPerQuad;
         int indexCount = quadCount * Render2DSpriteShaderContract.IndicesPerQuad;
         bool useUint32 = vertexCount > 0xFFFF;
-        EnsureVertexCapacity(vertexCount);
         EnsureIndexCapacity(indexCount, useUint32);
-
-        Span<byte> indexBytes = useUint32
-            ? MemoryMarshal.AsBytes(_indices32.AsSpan(0, indexCount))
-            : MemoryMarshal.AsBytes(_indices16.AsSpan(0, indexCount));
-        WriteSubmissions(submissions, vertexCount, indexCount, useUint32, indexBytes);
 
         _vertexByteLength = vertexCount * Render2DSpriteVertex.Stride;
         _indexCount = indexCount;
@@ -195,6 +229,18 @@ public sealed class Render2DSpriteBatchBuilder
             useUint32);
         return true;
     }
+
+    private static Render2DSpriteBatchBuildResult EmptyResult() =>
+        new(
+            ReadOnlySpan<byte>.Empty,
+            ReadOnlySpan<ushort>.Empty,
+            ReadOnlySpan<uint>.Empty,
+            ReadOnlySpan<Render2DBatchRange>.Empty,
+            0,
+            0,
+            0,
+            0,
+            false);
 
     private Render2DValidationErrorCode ValidateAll(
         ReadOnlySpan<Render2DSpriteSubmission> submissions,
@@ -382,21 +428,25 @@ public sealed class Render2DSpriteBatchBuilder
         return Math.Max(1, count);
     }
 
-    private void WriteSubmissions(
+    private void WriteSubmissionsCore(
         ReadOnlySpan<Render2DSpriteSubmission> submissions,
-        int vertexCount,
-        int indexCount,
-        bool useUint32,
-        Span<byte> indexBytes)
+        bool dynamicCapacity,
+        out int spriteCount,
+        out int quadCount)
     {
-        Span<Render2DSpriteVertex> vertices = MemoryMarshal.Cast<byte, Render2DSpriteVertex>(
-            _vertexBytes.AsSpan(0, vertexCount * Render2DSpriteVertex.Stride));
+        Span<Render2DSpriteVertex> vertices = MemoryMarshal.Cast<byte, Render2DSpriteVertex>(_vertexBytes.AsSpan());
+        int vertexQuadCapacity = vertices.Length / Render2DSpriteShaderContract.VerticesPerQuad;
 
         int quadIndex = 0;
         int spriteOffset = 0;
         int batchCount = 0;
         Render2DBatchKey currentKey = default;
         bool hasBatch = false;
+        int batchSpriteOffset = 0;
+        int batchIndexOffset = 0;
+        int batchFirstSubmission = 0;
+        int batchSpriteCount = 0;
+        int batchQuadCount = 0;
 
         for (int i = 0; i < submissions.Length; i++)
         {
@@ -406,59 +456,75 @@ public sealed class Render2DSpriteBatchBuilder
                 continue;
             }
 
-            int submissionQuads = MeasureQuadCount(in submission);
-            Render2DBatchKey key = Render2DBatchKey.From(in submission);
+            int submissionQuads = submission.HasSlice ? MeasureQuadCount(in submission) : 1;
+            if (dynamicCapacity && quadIndex + submissionQuads > vertexQuadCapacity)
+            {
+                EnsureVertexCapacity(
+                    (quadIndex + submissionQuads) * Render2DSpriteShaderContract.VerticesPerQuad,
+                    preserveVertexCount: quadIndex * Render2DSpriteShaderContract.VerticesPerQuad);
+                vertices = MemoryMarshal.Cast<byte, Render2DSpriteVertex>(_vertexBytes.AsSpan());
+                vertexQuadCapacity = vertices.Length / Render2DSpriteShaderContract.VerticesPerQuad;
+            }
+
             bool split = !hasBatch ||
-                !key.Equals(currentKey) ||
-                _batches[batchCount - 1].QuadCount + submissionQuads > _maxBatchQuads;
+                !MatchesBatchKey(in submission, in currentKey) ||
+                batchQuadCount + submissionQuads > _maxBatchQuads;
             if (split)
             {
+                Render2DBatchKey key = Render2DBatchKey.From(in submission);
+                if (hasBatch)
+                {
+                    _batches[batchCount - 1] = new Render2DBatchRange(
+                        currentKey,
+                        batchSpriteOffset,
+                        batchSpriteCount,
+                        batchQuadCount,
+                        batchIndexOffset,
+                        batchQuadCount * Render2DSpriteShaderContract.IndicesPerQuad,
+                        batchFirstSubmission,
+                        batchSpriteCount);
+                }
+
                 EnsureBatchCapacity(batchCount + 1);
-                _batches[batchCount] = new Render2DBatchRange(
-                    key,
-                    spriteOffset,
-                    0,
-                    0,
-                    quadIndex * 6,
-                    0,
-                    i,
-                    0);
                 batchCount++;
                 currentKey = key;
                 hasBatch = true;
+                batchSpriteOffset = spriteOffset;
+                batchIndexOffset = quadIndex * Render2DSpriteShaderContract.IndicesPerQuad;
+                batchFirstSubmission = i;
+                batchSpriteCount = 0;
+                batchQuadCount = 0;
             }
 
-            int written = WriteSubmission(
-                in submission,
-                quadIndex,
-                vertices,
-                indexBytes,
-                useUint32);
-
-            Render2DBatchRange range = _batches[batchCount - 1];
-            _batches[batchCount - 1] = range with
-            {
-                SpriteCount = range.SpriteCount + 1,
-                QuadCount = range.QuadCount + written,
-                IndexCount = range.IndexCount + (written * Render2DSpriteShaderContract.IndicesPerQuad),
-                SubmissionCount = range.SubmissionCount + 1,
-            };
-
+            int written = WriteSubmission(in submission, quadIndex, vertices);
+            batchSpriteCount++;
+            batchQuadCount += written;
             quadIndex += written;
             spriteOffset++;
         }
 
+        if (hasBatch)
+        {
+            _batches[batchCount - 1] = new Render2DBatchRange(
+                currentKey,
+                batchSpriteOffset,
+                batchSpriteCount,
+                batchQuadCount,
+                batchIndexOffset,
+                batchQuadCount * Render2DSpriteShaderContract.IndicesPerQuad,
+                batchFirstSubmission,
+                batchSpriteCount);
+        }
+
         _batchCount = batchCount;
-        _vertexByteLength = vertexCount * Render2DSpriteVertex.Stride;
-        _indexCount = indexCount;
+        spriteCount = spriteOffset;
+        quadCount = quadIndex;
     }
 
     private int WriteSubmission(
         in Render2DSpriteSubmission submission,
         int quadIndex,
-        Span<Render2DSpriteVertex> vertices,
-        Span<byte> indices,
-        bool useUint32)
+        Span<Render2DSpriteVertex> vertices)
     {
         Vec4 sourceColor = submission.Color;
         uint color = Render2DColorPacker.Pack(in sourceColor);
@@ -483,8 +549,6 @@ public sealed class Render2DSpriteBatchBuilder
                 in submission,
                 quadIndex,
                 vertices,
-                indices,
-                useUint32,
                 minX,
                 minY,
                 maxX,
@@ -522,8 +586,6 @@ public sealed class Render2DSpriteBatchBuilder
                     in submission,
                     quadIndex + written,
                     vertices,
-                    indices,
-                    useUint32,
                     localMinX,
                     localMinY,
                     localMaxX,
@@ -543,8 +605,6 @@ public sealed class Render2DSpriteBatchBuilder
                 in submission,
                 quadIndex,
                 vertices,
-                indices,
-                useUint32,
                 minX,
                 minY,
                 maxX,
@@ -564,8 +624,6 @@ public sealed class Render2DSpriteBatchBuilder
         in Render2DSpriteSubmission submission,
         int quadIndex,
         Span<Render2DSpriteVertex> vertices,
-        Span<byte> indices,
-        bool useUint32,
         float minX,
         float minY,
         float maxX,
@@ -577,60 +635,77 @@ public sealed class Render2DSpriteBatchBuilder
         uint color)
     {
         int vertexBase = quadIndex * Render2DSpriteShaderContract.VerticesPerQuad;
+        Span<Render2DSpriteVertex> quad = vertices.Slice(vertexBase, Render2DSpriteShaderContract.VerticesPerQuad);
+        ushort packedULeft = Render2DSpriteVertex.PackUv(uLeft);
+        ushort packedURight = Render2DSpriteVertex.PackUv(uRight);
+        ushort packedVTop = Render2DSpriteVertex.PackUv(vTop);
+        ushort packedVBottom = Render2DSpriteVertex.PackUv(vBottom);
 
-        Vec3 point = Vec3.Transform(new Vec3(minX, minY, 0.0f), submission.WorldMatrix);
-        vertices[vertexBase] = new Render2DSpriteVertex(
-            point.X,
-            point.Y,
-            Render2DSpriteVertex.PackUv(uLeft),
-            Render2DSpriteVertex.PackUv(vBottom),
-            color);
+        Mat4 m = submission.WorldMatrix;
+        float m11 = m.M11;
+        float m12 = m.M12;
+        float m21 = m.M21;
+        float m22 = m.M22;
+        float m41 = m.M41;
+        float m42 = m.M42;
 
-        point = Vec3.Transform(new Vec3(maxX, minY, 0.0f), submission.WorldMatrix);
-        vertices[vertexBase + 1] = new Render2DSpriteVertex(
-            point.X,
-            point.Y,
-            Render2DSpriteVertex.PackUv(uRight),
-            Render2DSpriteVertex.PackUv(vBottom),
-            color);
+        if (m12 == 0.0f && m21 == 0.0f)
+        {
+            float x0 = MathF.FusedMultiplyAdd(minX, m11, m41);
+            float x1 = MathF.FusedMultiplyAdd(maxX, m11, m41);
+            float y0 = MathF.FusedMultiplyAdd(minY, m22, m42);
+            float y1 = MathF.FusedMultiplyAdd(maxY, m22, m42);
 
-        point = Vec3.Transform(new Vec3(maxX, maxY, 0.0f), submission.WorldMatrix);
-        vertices[vertexBase + 2] = new Render2DSpriteVertex(
-            point.X,
-            point.Y,
-            Render2DSpriteVertex.PackUv(uRight),
-            Render2DSpriteVertex.PackUv(vTop),
-            color);
+            quad[0] = new Render2DSpriteVertex(x0, y0, packedULeft, packedVBottom, color);
+            quad[1] = new Render2DSpriteVertex(x1, y0, packedURight, packedVBottom, color);
+            quad[2] = new Render2DSpriteVertex(x1, y1, packedURight, packedVTop, color);
+            quad[3] = new Render2DSpriteVertex(x0, y1, packedULeft, packedVTop, color);
+            return;
+        }
 
-        point = Vec3.Transform(new Vec3(minX, maxY, 0.0f), submission.WorldMatrix);
-        vertices[vertexBase + 3] = new Render2DSpriteVertex(
-            point.X,
-            point.Y,
-            Render2DSpriteVertex.PackUv(uLeft),
-            Render2DSpriteVertex.PackUv(vTop),
-            color);
+        float minXm11 = minX * m11;
+        float maxXm11 = maxX * m11;
+        float minXm12 = minX * m12;
+        float maxXm12 = maxX * m12;
+        float minYm21 = MathF.FusedMultiplyAdd(minY, m21, m41);
+        float maxYm21 = MathF.FusedMultiplyAdd(maxY, m21, m41);
+        float minYm22 = MathF.FusedMultiplyAdd(minY, m22, m42);
+        float maxYm22 = MathF.FusedMultiplyAdd(maxY, m22, m42);
 
-        int indexBase = quadIndex * Render2DSpriteShaderContract.IndicesPerQuad;
-        WriteIndex(indices, indexBase, vertexBase, useUint32);
-        WriteIndex(indices, indexBase + 1, vertexBase + 1, useUint32);
-        WriteIndex(indices, indexBase + 2, vertexBase + 2, useUint32);
-        WriteIndex(indices, indexBase + 3, vertexBase, useUint32);
-        WriteIndex(indices, indexBase + 4, vertexBase + 2, useUint32);
-        WriteIndex(indices, indexBase + 5, vertexBase + 3, useUint32);
+        quad[0] = new Render2DSpriteVertex(minXm11 + minYm21, minXm12 + minYm22, packedULeft, packedVBottom, color);
+        quad[1] = new Render2DSpriteVertex(maxXm11 + minYm21, maxXm12 + minYm22, packedURight, packedVBottom, color);
+        quad[2] = new Render2DSpriteVertex(maxXm11 + maxYm21, maxXm12 + maxYm22, packedURight, packedVTop, color);
+        quad[3] = new Render2DSpriteVertex(minXm11 + maxYm21, minXm12 + maxYm22, packedULeft, packedVTop, color);
     }
 
-    private static void WriteIndex(Span<byte> indices, int index, int vertex, bool useUint32)
+    private static bool MatchesBatchKey(in Render2DSpriteSubmission submission, in Render2DBatchKey key)
     {
-        if (useUint32)
+        if (submission.Source.Id != key.Source.Id ||
+            submission.Source.Kind != key.Source.Kind ||
+            submission.MaterialId != key.MaterialId)
         {
-            uint value = (uint)vertex;
-            MemoryMarshal.Write(indices.Slice(index * sizeof(uint), sizeof(uint)), in value);
+            return false;
         }
-        else
+
+        bool requiresImmediate = submission.RequiresImmediate || submission.HasSlice;
+        if (requiresImmediate != key.RequiresImmediate ||
+            submission.HasClip != key.HasClip ||
+            submission.HasMask != key.HasMask)
         {
-            ushort value = (ushort)vertex;
-            MemoryMarshal.Write(indices.Slice(index * sizeof(ushort), sizeof(ushort)), in value);
+            return false;
         }
+
+        if (submission.HasClip && !submission.Clip.Equals(key.Clip))
+        {
+            return false;
+        }
+
+        if (submission.HasMask && !submission.Mask.Equals(key.Mask))
+        {
+            return false;
+        }
+
+        return true;
     }
 
     private void ResolveSliceLocalEdges(in Render2DSpriteSubmission submission)
@@ -720,7 +795,7 @@ public sealed class Render2DSpriteBatchBuilder
         edges[3] = first;
     }
 
-    private void EnsureVertexCapacity(int vertexCount)
+    private void EnsureVertexCapacity(int vertexCount, int preserveVertexCount = 0)
     {
         int requiredBytes = vertexCount * Render2DSpriteVertex.Stride;
         if (_vertexBytes.Length >= requiredBytes)
@@ -734,40 +809,89 @@ public sealed class Render2DSpriteBatchBuilder
             capacity *= 2;
         }
 
-        _vertexBytes = GC.AllocateArray<byte>(capacity, pinned: true);
+        byte[] next = GC.AllocateArray<byte>(capacity, pinned: true);
+        if (preserveVertexCount > 0)
+        {
+            _vertexBytes.AsSpan(0, preserveVertexCount * Render2DSpriteVertex.Stride).CopyTo(next);
+        }
+
+        _vertexBytes = next;
     }
 
     private void EnsureIndexCapacity(int indexCount, bool useUint32)
     {
         if (useUint32)
         {
-            if (_indices32.Length >= indexCount)
+            if (_indices32.Length < indexCount)
             {
-                return;
+                int capacity = Math.Max(InitialBufferBytes, _indices32.Length);
+                while (capacity < indexCount)
+                {
+                    capacity *= 2;
+                }
+
+                _indices32 = GC.AllocateArray<uint>(capacity, pinned: true);
+                _populatedIndices32Quads = 0;
             }
 
-            int capacity = Math.Max(InitialBufferBytes, _indices32.Length);
-            while (capacity < indexCount)
+            int targetQuads = _indices32.Length / Render2DSpriteShaderContract.IndicesPerQuad;
+            if (_populatedIndices32Quads < targetQuads)
             {
-                capacity *= 2;
+                FillQuadIndices32(_indices32, _populatedIndices32Quads, targetQuads);
+                _populatedIndices32Quads = targetQuads;
             }
 
-            _indices32 = GC.AllocateArray<uint>(capacity, pinned: true);
             return;
         }
 
-        if (_indices16.Length >= indexCount)
+        if (_indices16.Length < indexCount)
         {
-            return;
+            int shortCapacity = Math.Max(InitialBufferBytes, _indices16.Length);
+            while (shortCapacity < indexCount)
+            {
+                shortCapacity *= 2;
+            }
+
+            _indices16 = GC.AllocateArray<ushort>(shortCapacity, pinned: true);
+            _populatedIndices16Quads = 0;
         }
 
-        int shortCapacity = Math.Max(InitialBufferBytes, _indices16.Length);
-        while (shortCapacity < indexCount)
+        int targetShortQuads = _indices16.Length / Render2DSpriteShaderContract.IndicesPerQuad;
+        if (_populatedIndices16Quads < targetShortQuads)
         {
-            shortCapacity *= 2;
+            FillQuadIndices16(_indices16, _populatedIndices16Quads, targetShortQuads);
+            _populatedIndices16Quads = targetShortQuads;
         }
+    }
 
-        _indices16 = GC.AllocateArray<ushort>(shortCapacity, pinned: true);
+    private static void FillQuadIndices16(ushort[] indices, int startQuad, int endQuad)
+    {
+        for (int q = startQuad; q < endQuad; q++)
+        {
+            int v = q * Render2DSpriteShaderContract.VerticesPerQuad;
+            int idx = q * Render2DSpriteShaderContract.IndicesPerQuad;
+            indices[idx] = (ushort)v;
+            indices[idx + 1] = (ushort)(v + 1);
+            indices[idx + 2] = (ushort)(v + 2);
+            indices[idx + 3] = (ushort)v;
+            indices[idx + 4] = (ushort)(v + 2);
+            indices[idx + 5] = (ushort)(v + 3);
+        }
+    }
+
+    private static void FillQuadIndices32(uint[] indices, int startQuad, int endQuad)
+    {
+        for (int q = startQuad; q < endQuad; q++)
+        {
+            uint v = (uint)(q * Render2DSpriteShaderContract.VerticesPerQuad);
+            int idx = q * Render2DSpriteShaderContract.IndicesPerQuad;
+            indices[idx] = v;
+            indices[idx + 1] = v + 1u;
+            indices[idx + 2] = v + 2u;
+            indices[idx + 3] = v;
+            indices[idx + 4] = v + 2u;
+            indices[idx + 5] = v + 3u;
+        }
     }
 
     private void EnsureBatchCapacity(int needed)

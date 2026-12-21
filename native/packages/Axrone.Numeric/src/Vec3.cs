@@ -58,7 +58,7 @@ public readonly struct HardwareIntrinsicsStrategy : INormalizationStrategy
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static float ReciprocalSqrt(float lengthSquared)
     {
-        if (System.Runtime.Intrinsics.X86.Sse.IsSupported)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && System.Runtime.Intrinsics.X86.Sse.IsSupported)
         {
             Vector128<float> vec = Vector128.CreateScalar(lengthSquared);
             Vector128<float> estimate = System.Runtime.Intrinsics.X86.Sse.ReciprocalSqrt(vec);
@@ -395,9 +395,16 @@ public sealed class Vec3FormattingOptions
     } = "";
 }
 
+/// <remarks>
+/// Fields are intentionally public and mutable (interop ergonomics, matching
+/// <c>System.Numerics</c>). Do not mutate an instance while it is used as a
+/// hash-based collection key: <see cref="GetHashCode"/> reflects the current
+/// field values.
+/// </remarks>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct Vec3 :
     IEquatable<Vec3>,
+    IEqualityOperators<Vec3, Vec3, bool>,
     IAdditionOperators<Vec3, Vec3, Vec3>,
     IAdditiveIdentity<Vec3, Vec3>,
     ISubtractionOperators<Vec3, Vec3, Vec3>,
@@ -825,7 +832,7 @@ public struct Vec3 :
 
     public readonly bool TryFormat(Span<char> destination, out int charsWritten, ReadOnlySpan<char> format = default, IFormatProvider? provider = null)
     {
-        provider ??= CultureInfo.CurrentCulture;
+        provider ??= CultureInfo.InvariantCulture;
         int offset = 0;
 
         if (!TryAppendComponent(destination, ref offset, X, format, provider) ||
@@ -893,7 +900,7 @@ public struct Vec3 :
 
     public static bool TryParse(ReadOnlySpan<char> s, IFormatProvider? provider, out Vec3 result)
     {
-        provider ??= CultureInfo.CurrentCulture;
+        provider ??= CultureInfo.InvariantCulture;
         s = s.Trim();
 
         if (s.Length >= 2 && IsOpeningBracket(s[0]) && IsClosingBracket(s[^1]))
@@ -1768,6 +1775,24 @@ public struct Vec3 :
         (condition & trueValue) | (~condition & falseValue);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int IndexOf(Vec3 vector, float value)
+    {
+        if (vector.X == value) return 0;
+        if (vector.Y == value) return 1;
+        if (vector.Z == value) return 2;
+        return -1;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int LastIndexOf(Vec3 vector, float value)
+    {
+        if (vector.Z == value) return 2;
+        if (vector.Y == value) return 1;
+        if (vector.X == value) return 0;
+        return -1;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int IndexOf(Vec3 value, Vec3 target)
     {
         if (value.X == target.X)
@@ -1852,13 +1877,8 @@ public struct Vec3 :
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static Vec3 Shuffle(Vec3 value, byte x, byte y, byte z)
-    {
-        float rx = x == 0 ? value.X : x == 1 ? value.Y : x == 2 ? value.Z : 0F;
-        float ry = y == 0 ? value.X : y == 1 ? value.Y : y == 2 ? value.Z : 0F;
-        float rz = z == 0 ? value.X : z == 1 ? value.Y : z == 2 ? value.Z : 0F;
-        return new Vec3(rx, ry, rz);
-    }
+    public static Vec3 Shuffle(Vec3 value, byte x, byte y, byte z) =>
+        new(value[ComponentIndex.From(x)], value[ComponentIndex.From(y)], value[ComponentIndex.From(z)]);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vec3 RotateX(Vec3 vector, float angleRadians)

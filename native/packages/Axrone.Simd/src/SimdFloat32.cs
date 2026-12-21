@@ -42,6 +42,21 @@ public static unsafe partial class SimdFloat32
     public static void VectorLerp(ReadOnlySpan<float> a, ReadOnlySpan<float> b, float t, Span<float> destination)
         => SimdFloatingPointOps<float>.VectorLerp(a, b, t, destination);
 
+    /// <summary>
+    /// <c>destination = alpha * x + y</c> element-wise, as a separate multiply-add.
+    /// Capped at the 256-bit tier by measurement: contiguous 512-bit passes
+    /// clocked ~2x slower than 256-bit on the AVX-512 test machine (frequency
+    /// downclock; see the Batching IntegrateVelocity notes in Axrone.Batching).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    public static void Axpy(float alpha, ReadOnlySpan<float> x, ReadOnlySpan<float> y, Span<float> destination)
+        => SimdVectorDriver.BinaryScalar<Avx2WidthPolicy, float, AxpyOp<float, FastMathPolicy>>(x, y, alpha, destination);
+
+    /// <summary>Multiplies every element by <paramref name="scale"/> in place.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    public static void Scale(Span<float> source, float scale)
+        => SimdVectorDriver.UnaryScalar<MaxWidthPolicy, float, ScaleOp<float>>(source, scale, 0f, source);
+
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static void VectorClamp(ReadOnlySpan<float> source, float min, float max, Span<float> destination)
         => SimdFloatingPointOps<float>.VectorClamp(source, min, max, destination);

@@ -65,35 +65,37 @@ public static class ColorOps
     private const float D65Y = 1.0f;
     private const float D65Z = 1.08883f;
 
+    // Single source of truth: every named color resolves to its Colors palette
+    // constant, so "green"/"lightgray"/"darkgray" can never drift between APIs.
     private static readonly Dictionary<string, Rgba32> s_namedColors = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["transparent"] = new Rgba32(0, 0, 0, 0),
-        ["black"] = new Rgba32(0, 0, 0, 255),
-        ["white"] = new Rgba32(255, 255, 255, 255),
-        ["red"] = new Rgba32(255, 0, 0, 255),
-        ["green"] = new Rgba32(0, 255, 0, 255),
-        ["blue"] = new Rgba32(0, 0, 255, 255),
-        ["yellow"] = new Rgba32(255, 255, 0, 255),
-        ["cyan"] = new Rgba32(0, 255, 255, 255),
-        ["magenta"] = new Rgba32(255, 0, 255, 255),
-        ["orange"] = new Rgba32(255, 128, 0, 255),
-        ["purple"] = new Rgba32(128, 0, 128, 255),
-        ["brown"] = new Rgba32(153, 102, 51, 255),
-        ["pink"] = new Rgba32(255, 191, 204, 255),
-        ["gray"] = new Rgba32(128, 128, 128, 255),
-        ["grey"] = new Rgba32(128, 128, 128, 255),
-        ["lightgray"] = new Rgba32(191, 191, 191, 255),
-        ["lightgrey"] = new Rgba32(191, 191, 191, 255),
-        ["darkgray"] = new Rgba32(64, 64, 64, 255),
-        ["darkgrey"] = new Rgba32(64, 64, 64, 255),
-        ["navy"] = new Rgba32(0, 0, 128, 255),
-        ["maroon"] = new Rgba32(128, 0, 0, 255),
-        ["olive"] = new Rgba32(128, 128, 0, 255),
-        ["lime"] = new Rgba32(0, 255, 0, 255),
-        ["aqua"] = new Rgba32(0, 255, 255, 255),
-        ["teal"] = new Rgba32(0, 128, 128, 255),
-        ["silver"] = new Rgba32(192, 192, 192, 255),
-        ["fuchsia"] = new Rgba32(255, 0, 255, 255),
+        ["transparent"] = Colors.Transparent,
+        ["black"] = Colors.Black,
+        ["white"] = Colors.White,
+        ["red"] = Colors.Red,
+        ["green"] = Colors.Green,
+        ["blue"] = Colors.Blue,
+        ["yellow"] = Colors.Yellow,
+        ["cyan"] = Colors.Cyan,
+        ["magenta"] = Colors.Magenta,
+        ["orange"] = Colors.Orange,
+        ["purple"] = Colors.Purple,
+        ["brown"] = Colors.Brown,
+        ["pink"] = Colors.Pink,
+        ["gray"] = Colors.Gray,
+        ["grey"] = Colors.Gray,
+        ["lightgray"] = Colors.LightGray,
+        ["lightgrey"] = Colors.LightGray,
+        ["darkgray"] = Colors.DarkGray,
+        ["darkgrey"] = Colors.DarkGray,
+        ["navy"] = Colors.Navy,
+        ["maroon"] = Colors.Maroon,
+        ["olive"] = Colors.Olive,
+        ["lime"] = Colors.Lime,
+        ["aqua"] = Colors.Aqua,
+        ["teal"] = Colors.Teal,
+        ["silver"] = Colors.Silver,
+        ["fuchsia"] = Colors.Fuchsia,
     };
 
     private static float Mod(float n, float m) => (n % m + m) % m;
@@ -370,16 +372,46 @@ public static class ColorOps
     public static bool TryGetNamedColor(string name, out Rgba32 color)
     {
         ArgumentNullException.ThrowIfNull(name);
-        StringBuilder normalized = new(name.Length);
+        return TryGetNamedColor(name.AsSpan(), out color);
+    }
+
+    /// <summary>
+    /// Tries a named color lookup (case-insensitive, whitespace ignored)
+    /// without allocating. Normalized names longer than the stack buffer
+    /// cannot match any known color and simply return <see langword="false"/>.
+    /// </summary>
+    public static bool TryGetNamedColor(ReadOnlySpan<char> name, out Rgba32 color)
+    {
+        Span<char> normalized = stackalloc char[64];
+        int written = 0;
         foreach (char c in name)
         {
-            if (!char.IsWhiteSpace(c))
+            if (char.IsWhiteSpace(c))
             {
-                normalized.Append(char.ToLowerInvariant(c));
+                continue;
+            }
+
+            if (written == normalized.Length)
+            {
+                color = default;
+                return false;
+            }
+
+            normalized[written++] = c;
+        }
+
+        ReadOnlySpan<char> key = normalized[..written];
+        foreach ((string candidate, Rgba32 value) in s_namedColors)
+        {
+            if (key.Equals(candidate.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            {
+                color = value;
+                return true;
             }
         }
 
-        return s_namedColors.TryGetValue(normalized.ToString(), out color);
+        color = default;
+        return false;
     }
 
     /// <summary>Looks up a named color.</summary>
@@ -525,69 +557,94 @@ public static class ColorOps
         MathF.Abs(a.B - b.B) < epsilon &&
         MathF.Abs(a.A - b.A) < epsilon;
 
-    /// <summary>Generates a color harmony.</summary>
+    /// <summary>Generates a color harmony into a freshly allocated array.</summary>
     public static Rgba128Float[] GenerateHarmony(Rgba128Float baseColor, ColorHarmonyType type, int count = 5)
     {
-        HslColor hsl = ToHsl(baseColor);
-        var colors = new List<Rgba128Float>();
+        var result = new Rgba128Float[HarmonyCount(type, count)];
+        GenerateHarmony(baseColor, type, count, result.AsSpan());
+        return result;
+    }
 
+    /// <summary>
+    /// Generates a color harmony into <paramref name="destination"/> without
+    /// allocating. Returns the number of colors written.
+    /// </summary>
+    /// <exception cref="ArgumentException">The destination is too small.</exception>
+    public static int GenerateHarmony(Rgba128Float baseColor, ColorHarmonyType type, int count, Span<Rgba128Float> destination)
+    {
+        int needed = HarmonyCount(type, count);
+        if (destination.Length < needed)
+        {
+            ThrowHelper.ThrowArgumentException_BufferTooSmall();
+        }
+
+        HslColor hsl = ToHsl(baseColor);
         switch (type)
         {
             case ColorHarmonyType.Monochromatic:
                 for (int i = 0; i < count; i++)
                 {
                     float lightness = Math.Clamp(hsl.L + (i - 2) * 0.15f, 0f, 1f);
-                    colors.Add(FromHsl(hsl.H, hsl.S, lightness, hsl.A));
+                    destination[i] = FromHsl(hsl.H, hsl.S, lightness, hsl.A);
                 }
 
                 break;
 
             case ColorHarmonyType.Complementary:
-                colors.Add(baseColor);
-                colors.Add(FromHsl(Mod(hsl.H + 180f, 360f), hsl.S, hsl.L, hsl.A));
+                destination[0] = baseColor;
+                destination[1] = FromHsl(Mod(hsl.H + 180f, 360f), hsl.S, hsl.L, hsl.A);
                 break;
 
             case ColorHarmonyType.SplitComplementary:
-                colors.Add(baseColor);
-                colors.Add(FromHsl(Mod(hsl.H + 150f, 360f), hsl.S, hsl.L, hsl.A));
-                colors.Add(FromHsl(Mod(hsl.H + 210f, 360f), hsl.S, hsl.L, hsl.A));
+                destination[0] = baseColor;
+                destination[1] = FromHsl(Mod(hsl.H + 150f, 360f), hsl.S, hsl.L, hsl.A);
+                destination[2] = FromHsl(Mod(hsl.H + 210f, 360f), hsl.S, hsl.L, hsl.A);
                 break;
 
             case ColorHarmonyType.Triadic:
-                colors.Add(baseColor);
-                colors.Add(FromHsl(Mod(hsl.H + 120f, 360f), hsl.S, hsl.L, hsl.A));
-                colors.Add(FromHsl(Mod(hsl.H + 240f, 360f), hsl.S, hsl.L, hsl.A));
+                destination[0] = baseColor;
+                destination[1] = FromHsl(Mod(hsl.H + 120f, 360f), hsl.S, hsl.L, hsl.A);
+                destination[2] = FromHsl(Mod(hsl.H + 240f, 360f), hsl.S, hsl.L, hsl.A);
                 break;
 
             case ColorHarmonyType.Tetradic:
-                colors.Add(baseColor);
-                colors.Add(FromHsl(Mod(hsl.H + 90f, 360f), hsl.S, hsl.L, hsl.A));
-                colors.Add(FromHsl(Mod(hsl.H + 180f, 360f), hsl.S, hsl.L, hsl.A));
-                colors.Add(FromHsl(Mod(hsl.H + 270f, 360f), hsl.S, hsl.L, hsl.A));
+                destination[0] = baseColor;
+                destination[1] = FromHsl(Mod(hsl.H + 90f, 360f), hsl.S, hsl.L, hsl.A);
+                destination[2] = FromHsl(Mod(hsl.H + 180f, 360f), hsl.S, hsl.L, hsl.A);
+                destination[3] = FromHsl(Mod(hsl.H + 270f, 360f), hsl.S, hsl.L, hsl.A);
                 break;
 
             case ColorHarmonyType.Analogous:
                 for (int i = 0; i < count; i++)
                 {
                     float hue = Mod(hsl.H + (i - 2) * 30f, 360f);
-                    colors.Add(FromHsl(hue, hsl.S, hsl.L, hsl.A));
+                    destination[i] = FromHsl(hue, hsl.S, hsl.L, hsl.A);
                 }
 
                 break;
 
             case ColorHarmonyType.Square:
-                colors.Add(baseColor);
-                colors.Add(FromHsl(Mod(hsl.H + 90f, 360f), hsl.S, hsl.L, hsl.A));
-                colors.Add(FromHsl(Mod(hsl.H + 180f, 360f), hsl.S, hsl.L, hsl.A));
-                colors.Add(FromHsl(Mod(hsl.H + 270f, 360f), hsl.S, hsl.L, hsl.A));
+                destination[0] = baseColor;
+                destination[1] = FromHsl(Mod(hsl.H + 90f, 360f), hsl.S, hsl.L, hsl.A);
+                destination[2] = FromHsl(Mod(hsl.H + 180f, 360f), hsl.S, hsl.L, hsl.A);
+                destination[3] = FromHsl(Mod(hsl.H + 270f, 360f), hsl.S, hsl.L, hsl.A);
                 break;
 
             default:
                 throw new ArgumentOutOfRangeException(nameof(type), type, "Unsupported harmony type.");
         }
 
-        return [.. colors];
+        return needed;
     }
+
+    private static int HarmonyCount(ColorHarmonyType type, int count) => type switch
+    {
+        ColorHarmonyType.Monochromatic or ColorHarmonyType.Analogous => count,
+        ColorHarmonyType.Complementary => 2,
+        ColorHarmonyType.SplitComplementary or ColorHarmonyType.Triadic => 3,
+        ColorHarmonyType.Tetradic or ColorHarmonyType.Square => 4,
+        _ => throw new ArgumentOutOfRangeException(nameof(type), type, "Unsupported harmony type."),
+    };
 
     /// <summary>Creates from CIELAB (D65).</summary>
     public static Rgba128Float FromLab(float l, float a, float b, float alpha = 1f)

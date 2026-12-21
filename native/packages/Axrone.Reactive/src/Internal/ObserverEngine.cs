@@ -4,6 +4,7 @@ using System.Buffers;
 using System.Numerics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using Axrone.Utility.Backoff.SpinPolicies;
 
 /// <summary>Zero-allocation observer contract used by the internal hot registry.</summary>
 internal interface IValueObserver<T>
@@ -19,68 +20,6 @@ internal interface IValueObserver<T>
 internal interface IObserverFilter<T> where T : allows ref struct
 {
     bool ShouldDeliver(scoped ref readonly T value, uint slotTopicMask, nint context);
-}
-
-/// <summary>Contention backoff for slot reclamation and terminal drain.</summary>
-internal interface IBackoffPolicy
-{
-    static abstract void Backoff(ref int spinCount);
-}
-
-internal readonly struct AdaptiveSpinBackoffPolicy : IBackoffPolicy
-{
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void Backoff(ref int spinCount)
-    {
-        int count = ++spinCount;
-        if (count <= 16)
-        {
-            Thread.SpinWait(1 << Math.Min(count, 6));
-        }
-        else if ((count & 7) != 0)
-        {
-            Thread.Yield();
-        }
-        else
-        {
-            Thread.Sleep(0);
-        }
-    }
-}
-
-/// <summary>Cold-path telemetry; the null sink is eliminated by the JIT.</summary>
-internal interface IObserverMetricsSink
-{
-    static abstract void OnPublished(uint deliveredCount);
-
-    static abstract void OnSubscribed(uint slotIndex, uint activeSubscribers);
-
-    static abstract void OnUnsubscribed(uint slotIndex, uint activeSubscribers);
-
-    static abstract void OnObserverFault(Exception exception, uint slotIndex);
-}
-
-internal readonly struct NullObserverMetricsSink : IObserverMetricsSink
-{
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void OnPublished(uint deliveredCount)
-    {
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void OnSubscribed(uint slotIndex, uint activeSubscribers)
-    {
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void OnUnsubscribed(uint slotIndex, uint activeSubscribers)
-    {
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void OnObserverFault(Exception exception, uint slotIndex)
-    {
-    }
 }
 
 internal enum ObserverFaultBehavior : byte
@@ -268,14 +207,12 @@ internal struct EngineLifecycleState
 /// <para><b>Drain is multi-waiter.</b> <see cref="DrainAsync"/> hands every waiter the same
 /// completion task, so concurrent drains share one signal.</para>
 /// </remarks>
-internal class ObserverEngine<T, TBackoffPolicy, TMetricsSink> : IObserverEngine, IDisposable, IAsyncDisposable
-    where TBackoffPolicy : IBackoffPolicy
-    where TMetricsSink : IObserverMetricsSink
+internal sealed class ObserverEngine<T> : IObserverEngine, IDisposable, IAsyncDisposable
 {
     private const int PriorityCount = 3;
 
     [ThreadStatic]
-    private static ObserverEngine<T, TBackoffPolicy, TMetricsSink>?[]? t_dispatchStack;
+    private static ObserverEngine<T>?[]? t_dispatchStack;
 
     [ThreadStatic]
     private static int t_dispatchDepth;
@@ -309,7 +246,7 @@ internal class ObserverEngine<T, TBackoffPolicy, TMetricsSink> : IObserverEngine
             ThrowHelper.ThrowInvalidMaxObservers(maxObservers);
         }
 
-        _slots = GC.AllocateArray<SlotControlBlock>(maxObservers, pinned: true);
+        _slots = new SlotControlBlock[maxObservers];
         _observers = new IValueObserver<T>?[maxObservers];
         _slotMask = (uint)maxObservers - 1u;
         _maxSubscribers = options.MaxSubscribers <= 0
@@ -446,7 +383,6 @@ internal class ObserverEngine<T, TBackoffPolicy, TMetricsSink> : IObserverEngine
                     Interlocked.Increment(ref _lifecycle.ActiveSubscribers);
                 }
 
-                TMetricsSink.OnSubscribed(slotIndex, (uint)ActiveSubscriberCount);
                 token = new SubscriptionToken(slotIndex, nextGeneration);
                 return true;
             }
@@ -516,11 +452,10 @@ internal class ObserverEngine<T, TBackoffPolicy, TMetricsSink> : IObserverEngine
                     return false;
                 }
 
-                TBackoffPolicy.Backoff(ref spinCount);
+                AdaptiveSpinBackoff.Advance(ref spinCount);
             }
 
-            uint remaining = (uint)Interlocked.Decrement(ref _lifecycle.ActiveSubscribers);
-            TMetricsSink.OnUnsubscribed((uint)slotIndex, remaining);
+            Interlocked.Decrement(ref _lifecycle.ActiveSubscribers);
         }
 
         TryFinalizeSlot((int)slotIndex, token.Generation);
@@ -665,7 +600,6 @@ internal class ObserverEngine<T, TBackoffPolicy, TMetricsSink> : IObserverEngine
                             }
 
                             Interlocked.Increment(ref _observerFaultCount);
-                            TMetricsSink.OnObserverFault(exception, (uint)slotIndex);
 
                             if (_faultBehavior == ObserverFaultBehavior.FaultEngine)
                             {
@@ -687,7 +621,6 @@ internal class ObserverEngine<T, TBackoffPolicy, TMetricsSink> : IObserverEngine
                 }
             }
 
-            TMetricsSink.OnPublished(delivered);
             deliveredCount = delivered;
             return true;
         }
@@ -730,7 +663,7 @@ internal class ObserverEngine<T, TBackoffPolicy, TMetricsSink> : IObserverEngine
         int spinCount = 0;
         while ((Volatile.Read(ref _lifecycle.InFlightGate) & EngineLifecycleState.ActiveCountMask) != 1UL)
         {
-            TBackoffPolicy.Backoff(ref spinCount);
+            AdaptiveSpinBackoff.Advance(ref spinCount);
         }
 
         int[][] orders;
@@ -781,10 +714,9 @@ internal class ObserverEngine<T, TBackoffPolicy, TMetricsSink> : IObserverEngine
                             observer.OnCompleted(context);
                         }
                     }
-                    catch (Exception exception)
+                    catch (Exception)
                     {
                         Interlocked.Increment(ref _observerFaultCount);
-                        TMetricsSink.OnObserverFault(exception, (uint)slotIndex);
                     }
                 }
             }
@@ -844,7 +776,7 @@ internal class ObserverEngine<T, TBackoffPolicy, TMetricsSink> : IObserverEngine
         GC.SuppressFinalize(this);
     }
 
-    protected virtual void Dispose(bool disposing)
+    private void Dispose(bool disposing)
     {
         if (!disposing)
         {
@@ -884,10 +816,10 @@ internal class ObserverEngine<T, TBackoffPolicy, TMetricsSink> : IObserverEngine
 
     private void PushDispatchFrame()
     {
-        ObserverEngine<T, TBackoffPolicy, TMetricsSink>?[]? stack = t_dispatchStack;
+        ObserverEngine<T>?[]? stack = t_dispatchStack;
         if (stack is null)
         {
-            stack = new ObserverEngine<T, TBackoffPolicy, TMetricsSink>[8];
+            stack = new ObserverEngine<T>[8];
             t_dispatchStack = stack;
         }
         else if (t_dispatchDepth == stack.Length)
@@ -901,16 +833,16 @@ internal class ObserverEngine<T, TBackoffPolicy, TMetricsSink> : IObserverEngine
 
     private static void PopDispatchFrame()
     {
-        ObserverEngine<T, TBackoffPolicy, TMetricsSink>?[]? stack = t_dispatchStack;
+        ObserverEngine<T>?[]? stack = t_dispatchStack;
         if (stack is not null && t_dispatchDepth > 0)
         {
             stack[--t_dispatchDepth] = null;
         }
     }
 
-    private static bool IsDispatching(ObserverEngine<T, TBackoffPolicy, TMetricsSink> engine)
+    private static bool IsDispatching(ObserverEngine<T> engine)
     {
-        ObserverEngine<T, TBackoffPolicy, TMetricsSink>?[]? stack = t_dispatchStack;
+        ObserverEngine<T>?[]? stack = t_dispatchStack;
         if (stack is null)
         {
             return false;
@@ -1070,8 +1002,7 @@ internal class ObserverEngine<T, TBackoffPolicy, TMetricsSink> : IObserverEngine
                 continue;
             }
 
-            uint remaining = (uint)Interlocked.Decrement(ref _lifecycle.ActiveSubscribers);
-            TMetricsSink.OnUnsubscribed((uint)slotIndex, remaining);
+            Interlocked.Decrement(ref _lifecycle.ActiveSubscribers);
             TryFinalizeSlot(slotIndex, generation);
             return true;
         }
@@ -1099,20 +1030,6 @@ internal class ObserverEngine<T, TBackoffPolicy, TMetricsSink> : IObserverEngine
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool ShouldDeliver(scoped ref readonly T value, uint slotTopicMask, nint context) => true;
-    }
-}
-
-/// <summary>Default monomorphized engine.</summary>
-internal sealed class ObserverEngine<T> : ObserverEngine<T, AdaptiveSpinBackoffPolicy, NullObserverMetricsSink>
-{
-    public ObserverEngine()
-        : base()
-    {
-    }
-
-    public ObserverEngine(in ObserverEngineOptions options)
-        : base(in options)
-    {
     }
 }
 

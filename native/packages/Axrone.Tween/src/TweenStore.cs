@@ -46,6 +46,14 @@ public sealed class TweenStore : IDisposable
     private readonly int[] _sparse;
     private int _activeCount;
 
+    // Live slots that hold at least one user callback. The pump reads this once per frame instead of
+    // loading the channel byte and four callback arrays for every tween: with nothing registered the
+    // delivery switch cannot do anything but test for null.
+    private int _callbackSlots;
+
+    /// <summary>Lane width of one tween in <see cref="SampleCurrents"/>.</summary>
+    private const int LanesPerTween = 4;
+
     private readonly int[] _nextFree;
     private int _freeHead;
     private readonly Lock _gate = new();
@@ -125,6 +133,23 @@ public sealed class TweenStore : IDisposable
     /// <summary>Live tweens.</summary>
     public int ActiveCount => Volatile.Read(ref _activeCount);
 
+    /// <summary>Live slots holding at least one user callback; drives the pump's delivery path.</summary>
+    internal int CallbackSlotCount => Volatile.Read(ref _callbackSlots);
+
+    /// <summary>
+    /// Whether one slot carries a delivery callback. The custom easing delegate is excluded on
+    /// purpose: it is curve math the pump always evaluates, not a value delivery.
+    /// </summary>
+    private bool SlotHasCallbacks(int i) =>
+        (_updateFloats[i] is not null)
+        || (_updateVector2s[i] is not null)
+        || (_updateVector3s[i] is not null)
+        || (_updateVector4s[i] is not null)
+        || (_onStarts[i] is not null)
+        || (_onCompletes[i] is not null)
+        || (_onSteps[i] is not null)
+        || (_onKills[i] is not null);
+
     /// <summary>Dense slot at the position (tick iteration).</summary>
     public int GetDense(int index) => _dense[index];
 
@@ -199,8 +224,26 @@ public sealed class TweenStore : IDisposable
         _onSteps[i] = onStepComplete;
         _onKills[i] = onKill;
 
+        bool hasCallbacks = (onUpdateFloat is not null)
+            || (onUpdateVector2 is not null)
+            || (onUpdateVector3 is not null)
+            || (onUpdateVector4 is not null)
+            || (onStart is not null)
+            || (onComplete is not null)
+            || (onStepComplete is not null)
+            || (onKill is not null);
+
+        // Counted under the same gate that publishes the slot to dense iteration, and before
+        // _activeCount moves, so any tween this frame can reach was already counted when the pump
+        // read the flag. A slot only ever gets here after a won claim nulled its lanes, so the
+        // increment is one per occupancy and the count cannot drift upward from reuse.
         lock (_gate)
         {
+            if (hasCallbacks)
+            {
+                Interlocked.Increment(ref _callbackSlots);
+            }
+
             int denseIndex = _activeCount++;
             _dense[denseIndex] = i;
             _sparse[i] = denseIndex;
@@ -252,6 +295,13 @@ public sealed class TweenStore : IDisposable
     {
         int completed = 0;
         int count = ActiveCount;
+
+        // One snapshot for the whole frame. Initialize raises the count under the same gate that
+        // publishes the slot to dense iteration, and raises it before publishing, so no tween this
+        // loop can reach was registered without being counted. The count only ever goes down on a
+        // won claim, so a stale read can keep delivery on but cannot switch it off for a tween that
+        // needs it.
+        bool deliver = Volatile.Read(ref _callbackSlots) != 0;
         for (int d = 0; d < count; d++)
         {
             int slot = _dense[d];
@@ -262,13 +312,16 @@ public sealed class TweenStore : IDisposable
 
             try
             {
-                if (TickSlot(slot, delta, globalTimeScale))
+                if (TickSlot(slot, delta, globalTimeScale, deliver))
                 {
                     // Read everything the settlement needs before claiming: the claim
                     // releases the callbacks. A lost claim means an external cancel won
                     // the race and already settled this tween — report nothing more.
                     uint generation = GenerationOf((uint)slot);
-                    Action? onComplete = OnCompleteOf(slot);
+
+                    // Skipping this read is only sound because Initialize is the sole writer of
+                    // _onCompletes and it also raised the count that put us on the delivering path.
+                    Action? onComplete = deliver ? OnCompleteOf(slot) : null;
                     if (!TryRetire((uint)slot))
                     {
                         continue;
@@ -317,7 +370,7 @@ public sealed class TweenStore : IDisposable
         TweenEventSource.Log.FaultOccurred(fault.GetType().Name, fault.Message);
     }
 
-    private bool TickSlot(int slot, DurationNs delta, float globalTimeScale)
+    private bool TickSlot(int slot, DurationNs delta, float globalTimeScale, bool deliver)
     {
         long effectiveDelta = (long)(delta.Value * globalTimeScale * _timeScales[slot]);
         long elapsed = _elapsed[slot].Value + effectiveDelta;
@@ -341,20 +394,25 @@ public sealed class TweenStore : IDisposable
             Vector128.Multiply(Vector128.Subtract(_ends[slot], _starts[slot]), Vector128.Create(factor)));
         _currents[slot] = current;
 
-        switch (_channels[slot])
+        // deliver is false only when the store holds no callback at all, so this skips a channel
+        // load, a switch and one array read per tween without changing what anyone observes.
+        if (deliver)
         {
-            case 1:
-                OnUpdateFloatOf(slot)?.Invoke(current.GetElement(0));
-                break;
-            case 2:
-                OnUpdateVector2Of(slot)?.Invoke(new Vec2(current.GetElement(0), current.GetElement(1)));
-                break;
-            case 3:
-                OnUpdateVector3Of(slot)?.Invoke(new Vec3(current.GetElement(0), current.GetElement(1), current.GetElement(2)));
-                break;
-            default:
-                OnUpdateVector4Of(slot)?.Invoke((Vec4)current);
-                break;
+            switch (_channels[slot])
+            {
+                case 1:
+                    OnUpdateFloatOf(slot)?.Invoke(current.GetElement(0));
+                    break;
+                case 2:
+                    OnUpdateVector2Of(slot)?.Invoke(new Vec2(current.GetElement(0), current.GetElement(1)));
+                    break;
+                case 3:
+                    OnUpdateVector3Of(slot)?.Invoke(new Vec3(current.GetElement(0), current.GetElement(1), current.GetElement(2)));
+                    break;
+                default:
+                    OnUpdateVector4Of(slot)?.Invoke((Vec4)current);
+                    break;
+            }
         }
 
         if (active < duration)
@@ -380,12 +438,20 @@ public sealed class TweenStore : IDisposable
                 SwapEnds(slot);
             }
 
-            OnStepCompleteOf(slot)?.Invoke();
+            if (deliver)
+            {
+                OnStepCompleteOf(slot)?.Invoke();
+            }
+
             return false;
         }
 
         // Final playthrough: step fires here too, then completion follows upstream.
-        OnStepCompleteOf(slot)?.Invoke();
+        if (deliver)
+        {
+            OnStepCompleteOf(slot)?.Invoke();
+        }
+
         return true;
     }
 
@@ -428,19 +494,15 @@ public sealed class TweenStore : IDisposable
 
         SetState(i, TweenState.Inactive);
 
-        int denseIndex = _sparse[i];
-        int last = _dense[_activeCount - 1];
-        _dense[denseIndex] = last;
-        _sparse[last] = denseIndex;
-        _activeCount--;
-        return true;
-    }
-
-    /// <summary>Releases callbacks and recycles the slot once the claim is visible.</summary>
-    private void FinishRetire(int i)
-    {
-        uint generation = _generations[i] + 1;
-        _generations[i] = generation == 0 ? 1 : generation;
+        // Callback release belongs to the claim, not to a step after it. Only a winning claim runs
+        // this, so exactly one decrement pairs with the increment in Initialize and the count can
+        // never drift; the failure mode that remains is over-counting through a direct SetState,
+        // which only ever keeps delivery switched on. Readers take the delegates into locals
+        // before claiming, so nothing here is observed too late.
+        if (SlotHasCallbacks(i))
+        {
+            Interlocked.Decrement(ref _callbackSlots);
+        }
 
         _updateFloats[i] = null;
         _updateVector2s[i] = null;
@@ -450,6 +512,24 @@ public sealed class TweenStore : IDisposable
         _onCompletes[i] = null;
         _onSteps[i] = null;
         _onKills[i] = null;
+
+        int denseIndex = _sparse[i];
+        int last = _dense[_activeCount - 1];
+        _dense[denseIndex] = last;
+        _sparse[last] = denseIndex;
+        _activeCount--;
+        return true;
+    }
+
+    /// <summary>
+    /// Recycles an already-retired slot. The delivery callbacks were released by the claim itself
+    /// (<see cref="TryRetireLocked"/>); the easing delegate is dropped here because it is curve math,
+    /// not a delivery, and is not part of the pump's callback count.
+    /// </summary>
+    private void FinishRetire(int i)
+    {
+        uint generation = _generations[i] + 1;
+        _generations[i] = generation == 0 ? 1 : generation;
         _customEasings[i] = null;
 
         while (true)
@@ -617,6 +697,38 @@ public sealed class TweenStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// Copies the current lane set of every live tween into <paramref name="destination"/>, four
+    /// lanes per tween, in dense tick order, and returns how many tweens were written. This is the
+    /// allocation-free alternative to registering one OnUpdate callback per tween: the pump cannot
+    /// deliver to a caller-owned buffer without a delegate per slot, and that delegate indirection
+    /// is what makes callback delivery cost more per tween as the set grows. A destination shorter
+    /// than <see cref="ActiveCount"/> * 4 lanes truncates instead of throwing, so a caller can size
+    /// one buffer once and reuse it every frame. Paused tweens are included and report the value
+    /// frozen at pause.
+    /// </summary>
+    public int SampleCurrents(Span<float> destination)
+    {
+        int count = ActiveCount;
+        int fits = destination.Length / LanesPerTween;
+        if (count > fits)
+        {
+            count = fits;
+        }
+
+        for (int d = 0; d < count; d++)
+        {
+            Vector128<float> current = _currents[_dense[d]];
+            int offset = d * LanesPerTween;
+            destination[offset] = current.GetElement(0);
+            destination[offset + 1] = current.GetElement(1);
+            destination[offset + 2] = current.GetElement(2);
+            destination[offset + 3] = current.GetElement(3);
+        }
+
+        return count;
+    }
+
     /// <summary>Reads a state cell.</summary>
     public TweenState GetState(int index) => (TweenState)Volatile.Read(ref _states[index]);
 
@@ -666,6 +778,10 @@ public sealed class TweenStore : IDisposable
             Array.Clear(_onSteps);
             Array.Clear(_onKills);
             Array.Clear(_customEasings);
+
+            // The callback arrays are gone, so the counter that indexes them must not claim
+            // otherwise: nothing pumps a disposed store, but the two facts should agree.
+            Volatile.Write(ref _callbackSlots, 0);
         }
     }
 }

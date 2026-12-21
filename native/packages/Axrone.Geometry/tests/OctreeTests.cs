@@ -370,27 +370,15 @@ public class OctreeTests
     }
 
     [Fact]
-    public void Complete_And_Dispose_Poison()
+    public void Dispose_PoisonsInsert()
     {
-        using var tree = CreateTree();
+        var tree = CreateTree();
         tree.Insert(Box(0, 1), 1);
-        tree.Complete();
+        tree.Dispose();
 
         Action insert = () => tree.Insert(Box(2, 1), 2);
         insert.Should().Throw<ObjectDisposedException>();
         tree.TryInsert(Box(2, 1), 2).Outcome.Should().Be(InsertOutcome.Disposed);
-    }
-
-    [Fact]
-    public async Task DrainAsync_SettlesAndDisposes()
-    {
-        var tree = CreateTree();
-        tree.Insert(Box(0, 1), 1);
-
-        await tree.DrainAsync();
-
-        Action insert = () => tree.Insert(Box(2, 1), 2);
-        insert.Should().Throw<ObjectDisposedException>();
     }
 
     [Fact]

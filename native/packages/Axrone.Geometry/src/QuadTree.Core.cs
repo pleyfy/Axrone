@@ -1,8 +1,5 @@
 namespace Axrone.Geometry;
 
-using System.Runtime.ExceptionServices;
-using Axrone.Utility.Backoff;
-
 /// <summary>
 /// Tuning knobs of a quad tree: how many elements a leaf holds before it
 /// splits, how deep the split cascade may go, and how large the node and
@@ -176,29 +173,21 @@ internal struct QuadTreeState
 /// than growing the tree: a quad covers exactly what it was built with.
 /// </summary>
 /// <typeparam name="T">Payload type carried alongside the point.</typeparam>
-/// <typeparam name="TBackoff">Spin policy for the optimistic-retry loop; the house backoff, not a local copy.</typeparam>
-/// <typeparam name="TMetrics">Traversal instrumentation sink.</typeparam>
-public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
+public sealed partial class QuadTree<T> : IQuadIndex<T>
     where T : unmanaged
-    where TBackoff : struct, Axrone.Utility.Backoff.ISpinBackoff
-    where TMetrics : struct, IQuadMetricsSink
 {
     private const int MaxSpinBeforeLock = 64;
 
     private static class LifecycleState
     {
         public const int Active = 0;
-        public const int Completed = 1;
-        public const int Disposing = 2;
-        public const int Disposed = 3;
-        public const int Faulted = 4;
+        public const int Disposed = 1;
     }
 
     private readonly Lock _syncLock = new();
     private readonly Aabb2D _rootBounds;
     private readonly int _maxElementsPerNode;
     private readonly int _maxDepth;
-    private ExceptionDispatchInfo? _faultInfo;
 
     private QuadTreeState _state;
     private QuadNode[] _nodes;
@@ -224,8 +213,8 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
         int initialNodes = Math.Max(config.InitialNodeCapacity, 4);
         int initialElements = Math.Max(config.InitialElementCapacity, 4);
 
-        _nodes = GC.AllocateArray<QuadNode>(initialNodes, pinned: true);
-        _elements = GC.AllocateArray<QuadElementEntry<T>>(initialElements, pinned: true);
+        _nodes = new QuadNode[initialNodes];
+        _elements = new QuadElementEntry<T>[initialElements];
 
         _nodes[0] = new QuadNode
         {
@@ -269,11 +258,7 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
         {
             lock (_syncLock)
             {
-                ThrowIfDisposedOrFaulted();
-                if (Volatile.Read(ref _state.Lifecycle) == LifecycleState.Completed)
-                {
-                    ThrowHelper.ThrowComponentCompleted();
-                }
+                ThrowIfDisposed();
 
                 BeginMutation();
 
@@ -294,22 +279,16 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
                             _totalItems++;
 
                             EndMutation();
-                            TMetrics.RecordInsert();
                             return true;
                         }
 
                         SplitNode(currentIdx);
                         currNode = ref GetNodeRef(currentIdx);
-                        TMetrics.RecordSubdivision();
                     }
 
                     currentIdx = ChildAt(currNode.FirstChildIndex, GetQuadrant(in currNode.Bounds, in point));
                 }
             }
-        }
-        catch (Exception ex) when (FaultIfNeeded(ex))
-        {
-            throw;
         }
         finally
         {
@@ -334,11 +313,7 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
         {
             lock (_syncLock)
             {
-                ThrowIfDisposedOrFaulted();
-                if (Volatile.Read(ref _state.Lifecycle) == LifecycleState.Completed)
-                {
-                    ThrowHelper.ThrowComponentCompleted();
-                }
+                ThrowIfDisposed();
 
                 BeginMutation();
 
@@ -371,7 +346,6 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
                                 _totalItems--;
 
                                 EndMutation();
-                                TMetrics.RecordRemove();
                                 return true;
                             }
 
@@ -387,10 +361,6 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
                 }
             }
         }
-        catch (Exception ex) when (FaultIfNeeded(ex))
-        {
-            throw;
-        }
         finally
         {
             ExitOperation();
@@ -405,11 +375,7 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
         {
             lock (_syncLock)
             {
-                ThrowIfDisposedOrFaulted();
-                if (Volatile.Read(ref _state.Lifecycle) == LifecycleState.Completed)
-                {
-                    ThrowHelper.ThrowComponentCompleted();
-                }
+                ThrowIfDisposed();
 
                 BeginMutation();
 
@@ -435,37 +401,6 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
         finally
         {
             ExitOperation();
-        }
-    }
-
-    /// <inheritdoc/>
-    public void Complete(Exception? error = null)
-    {
-        if (error is not null)
-        {
-            _faultInfo = ExceptionDispatchInfo.Capture(error);
-            Interlocked.Exchange(ref _state.Lifecycle, LifecycleState.Faulted);
-            return;
-        }
-
-        Interlocked.CompareExchange(ref _state.Lifecycle, LifecycleState.Completed, LifecycleState.Active);
-    }
-
-    /// <inheritdoc/>
-    public async ValueTask DrainAsync(CancellationToken cancellationToken = default)
-    {
-        Complete();
-
-        int spinCount = 0;
-        while (Volatile.Read(ref _state.ActiveCount) > 0)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            TBackoff.Advance(ref spinCount);
-            if (spinCount > 30)
-            {
-                await Task.Yield();
-                spinCount = 0;
-            }
         }
     }
 
@@ -499,26 +434,6 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
         }
 
         GC.SuppressFinalize(this);
-    }
-
-    /// <inheritdoc/>
-    public async ValueTask DisposeAsync()
-    {
-        int prior = Interlocked.CompareExchange(ref _state.Lifecycle, LifecycleState.Disposing, LifecycleState.Active);
-        if (prior == LifecycleState.Disposed || prior == LifecycleState.Disposing)
-        {
-            return;
-        }
-
-        try
-        {
-            await DrainAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-        finally
-        {
-            Dispose();
-            GC.SuppressFinalize(this);
-        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -644,7 +559,7 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
         if ((uint)_elements.Length <= _elementCount)
         {
             int newCap = _elements.Length * 2;
-            QuadElementEntry<T>[] newArr = GC.AllocateArray<QuadElementEntry<T>>(newCap, pinned: true);
+            QuadElementEntry<T>[] newArr = new QuadElementEntry<T>[newCap];
             _elements.AsSpan().CopyTo(newArr);
             Volatile.Write(ref _elements, newArr);
         }
@@ -673,7 +588,7 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
         if ((uint)_nodes.Length < _nodeCount + 4)
         {
             int newCap = _nodes.Length * 2;
-            QuadNode[] newArr = GC.AllocateArray<QuadNode>(newCap, pinned: true);
+            QuadNode[] newArr = new QuadNode[newCap];
             _nodes.AsSpan().CopyTo(newArr);
             Volatile.Write(ref _nodes, newArr);
         }
@@ -700,7 +615,7 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void EnterOperation()
     {
-        ThrowIfDisposedOrFaulted();
+        ThrowIfDisposed();
         Interlocked.Increment(ref _state.ActiveCount);
     }
 
@@ -711,24 +626,11 @@ public sealed partial class QuadTree<T, TBackoff, TMetrics> : IQuadIndex<T>
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void ThrowIfDisposedOrFaulted()
+    private void ThrowIfDisposed()
     {
-        int state = Volatile.Read(ref _state.Lifecycle);
-        if (state == LifecycleState.Faulted)
+        if (Volatile.Read(ref _state.Lifecycle) == LifecycleState.Disposed)
         {
-            ThrowHelper.ThrowComponentFaulted(_faultInfo);
+            ThrowHelper.ThrowObjectDisposed(nameof(QuadTree<T>));
         }
-
-        if (state >= LifecycleState.Disposing)
-        {
-            ThrowHelper.ThrowObjectDisposed(nameof(QuadTree<T, TBackoff, TMetrics>));
-        }
-    }
-
-    private bool FaultIfNeeded(Exception ex)
-    {
-        _faultInfo = ExceptionDispatchInfo.Capture(ex);
-        Interlocked.Exchange(ref _state.Lifecycle, LifecycleState.Faulted);
-        return false;
     }
 }

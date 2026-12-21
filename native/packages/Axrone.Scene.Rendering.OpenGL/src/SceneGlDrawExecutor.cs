@@ -49,6 +49,14 @@ public sealed class SceneGlDrawExecutor
     private const string FogDensityUniform = "u_FogDensity";
     private const string FogRangeUniform = "u_FogStartEnd";
 
+    internal const string RenderTargetSizeUniform = "_RenderTargetSize";
+    internal const string ObjectBoundsCenterUniform = "_ObjectBoundsCenter";
+    internal const string ObjectBoundsSizeUniform = "_ObjectBoundsSize";
+    internal const string MainLightDirectionUniform = "_MainLightDirection";
+    internal const string MainLightColorUniform = "_MainLightColor";
+
+    private static readonly Vec3 DefaultMainLightDirection = new(0f, 1f, 0f);
+
     private readonly GLContext _context;
     private readonly SceneGlAssetCache _assets;
 
@@ -106,6 +114,7 @@ public sealed class SceneGlDrawExecutor
         Mat4 projection = camera.ProjectionMatrix;
         Mat4 viewProjection = camera.ViewProjectionMatrix;
         Vec3 cameraPosition = camera.Position;
+        Vec2 renderTargetSize = new(Math.Max(1, camera.ViewportWidth), Math.Max(1, camera.ViewportHeight));
 
         int drawCalls = 0;
         for (int i = 0; i < items.Length; i++)
@@ -135,6 +144,9 @@ public sealed class SceneGlDrawExecutor
             shader.SetVec3(CameraPositionUniform, in cameraPosition);
             shader.SetFloat(ElapsedUniform, elapsedSeconds);
             shader.SetBool(ReceiveLightingUniform, item.ReceiveLighting);
+
+            Aabb3D worldBounds = ResolveWorldBounds(in item, mesh.Bounds, in model);
+            ApplyExternalUniforms(shader, in renderTargetSize, in worldBounds, in lights);
 
             ApplySurface(shader, material.Surface);
             SceneGlMaterialExtensionBinder.Bind(shader, material.Surface);
@@ -197,6 +209,66 @@ public sealed class SceneGlDrawExecutor
             _context.State.SetClearDepth(depth);
             _context.GL.Clear(GLConst.DepthBufferBit);
         }
+    }
+
+    /// <summary>
+    /// Resolves the world-space AABB that feeds the <c>_ObjectBounds*</c> uniforms.
+    /// Mesh bounds win because they carry per-axis extents; the render item's bounding
+    /// sphere is only a fallback for meshes that publish no box. An item with neither
+    /// reports a unit box at the origin so shaders that divide by size never see zero.
+    /// </summary>
+    internal static Aabb3D ResolveWorldBounds(in SceneRenderItem item, in Aabb3D meshBounds, in Mat4 model)
+    {
+        Vec3 localSize = meshBounds.Size;
+        if (localSize.X > 0f || localSize.Y > 0f || localSize.Z > 0f)
+        {
+            return meshBounds.Transform(in model);
+        }
+
+        if (item.HasBounds)
+        {
+            return Aabb3D.FromSphere(item.WorldBounds).Transform(in model);
+        }
+
+        return Aabb3D.FromCenterExtents(Vec3.Zero, new Vec3(0.5f, 0.5f, 0.5f));
+    }
+
+    /// <summary>
+    /// Binds the engine-owned ("external") uniforms a contract shader may reference but never
+    /// author: render target size, world object bounds, and the main directional light.
+    /// Every write is location-guarded by <see cref="SceneGlShader"/>, so a program that
+    /// optimizes a uniform away simply ignores the call.
+    /// </summary>
+    internal static void ApplyExternalUniforms(
+        SceneGlShader shader,
+        in Vec2 renderTargetSize,
+        in Aabb3D worldBounds,
+        in LightingValues lights)
+    {
+        ArgumentNullException.ThrowIfNull(shader);
+
+        shader.SetVec2(RenderTargetSizeUniform, in renderTargetSize);
+
+        Vec3 boundsCenter = worldBounds.Center;
+        Vec3 boundsSize = worldBounds.Size;
+        shader.SetVec3(ObjectBoundsCenterUniform, in boundsCenter);
+        shader.SetVec3(ObjectBoundsSizeUniform, in boundsSize);
+
+        Vec3 mainLightDirection = ResolveMainLightDirection(lights.DirectionalDirection);
+        Vec3 mainLightColor = lights.DirectionalColor;
+        shader.SetVec3(MainLightDirectionUniform, in mainLightDirection);
+        shader.SetVec3(MainLightColorUniform, in mainLightColor);
+    }
+
+    /// <summary>
+    /// Returns a unit-length main light direction, falling back to +Y when the scene has no
+    /// directional light. Mirrors the <c>length(u_LightDirection) &gt; 1e-5</c> guard the built-in
+    /// shader bodies apply, so a zero-length light never reaches <c>normalize()</c> in GLSL.
+    /// </summary>
+    internal static Vec3 ResolveMainLightDirection(Vec3 direction)
+    {
+        float length = direction.Length();
+        return length > 1e-5f ? direction / length : DefaultMainLightDirection;
     }
 
     internal static void ApplyFog(SceneGlShader shader, in SceneFogState fog)

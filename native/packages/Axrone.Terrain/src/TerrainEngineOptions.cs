@@ -44,11 +44,9 @@ public sealed class TerrainEngineOptions
 /// are type arguments, so the built engine dispatches to them without runtime policy lookup.
 /// </summary>
 /// <typeparam name="TSurface">Surface evaluator policy.</typeparam>
-/// <typeparam name="TBackoff">Spin backoff policy from <c>Axrone.Utility</c>.</typeparam>
 /// <typeparam name="TObserver">Chunk lifecycle observer policy.</typeparam>
-public struct TerrainEngineBuilder<TSurface, TBackoff, TObserver>
+public struct TerrainEngineBuilder<TSurface, TObserver>
     where TSurface : struct, ISurfaceEvaluator<TSurface>
-    where TBackoff : struct, ISpinBackoff
     where TObserver : struct, IChunkLifecyclePolicy<TObserver>
 {
     private TSurface _surface;
@@ -70,7 +68,7 @@ public struct TerrainEngineBuilder<TSurface, TBackoff, TObserver>
     /// <summary>Supplies the surface evaluator.</summary>
     /// <param name="surface">Surface policy instance.</param>
     /// <returns>This builder.</returns>
-    public TerrainEngineBuilder<TSurface, TBackoff, TObserver> WithSurface(TSurface surface)
+    public TerrainEngineBuilder<TSurface, TObserver> WithSurface(TSurface surface)
     {
         _surface = surface;
         _hasSurface = true;
@@ -80,7 +78,7 @@ public struct TerrainEngineBuilder<TSurface, TBackoff, TObserver>
     /// <summary>Sets the grid cell size.</summary>
     /// <param name="cellSize">World-space cell size.</param>
     /// <returns>This builder.</returns>
-    public TerrainEngineBuilder<TSurface, TBackoff, TObserver> WithCellSize(float cellSize)
+    public TerrainEngineBuilder<TSurface, TObserver> WithCellSize(float cellSize)
     {
         _cellSize = cellSize;
         return this;
@@ -89,7 +87,7 @@ public struct TerrainEngineBuilder<TSurface, TBackoff, TObserver>
     /// <summary>Sets the world-space height scale.</summary>
     /// <param name="maxHeight">Height applied to a normalized height of 1.</param>
     /// <returns>This builder.</returns>
-    public TerrainEngineBuilder<TSurface, TBackoff, TObserver> WithMaxHeight(float maxHeight)
+    public TerrainEngineBuilder<TSurface, TObserver> WithMaxHeight(float maxHeight)
     {
         _maxHeight = maxHeight;
         return this;
@@ -98,7 +96,7 @@ public struct TerrainEngineBuilder<TSurface, TBackoff, TObserver>
     /// <summary>Sets the chunk slot capacity.</summary>
     /// <param name="poolCapacity">Number of resident chunk slots.</param>
     /// <returns>This builder.</returns>
-    public TerrainEngineBuilder<TSurface, TBackoff, TObserver> WithPoolCapacity(int poolCapacity)
+    public TerrainEngineBuilder<TSurface, TObserver> WithPoolCapacity(int poolCapacity)
     {
         _poolCapacity = poolCapacity;
         return this;
@@ -107,7 +105,7 @@ public struct TerrainEngineBuilder<TSurface, TBackoff, TObserver>
     /// <summary>Builds the engine.</summary>
     /// <returns>A configured engine.</returns>
     /// <exception cref="TerrainException">No surface was supplied or a value is invalid.</exception>
-    public readonly TerrainEngine<TSurface, TBackoff, TObserver> Build()
+    public readonly TerrainEngine<TSurface, TObserver> Build()
     {
         if (!_hasSurface)
         {
@@ -121,6 +119,6 @@ public struct TerrainEngineBuilder<TSurface, TBackoff, TObserver>
             PoolCapacity = _poolCapacity,
         };
         options.Validate();
-        return new TerrainEngine<TSurface, TBackoff, TObserver>(options, _surface);
+        return new TerrainEngine<TSurface, TObserver>(options, _surface);
     }
 }

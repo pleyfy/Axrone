@@ -25,20 +25,14 @@ namespace Axrone.Random;
 /// a thread lands on depends on its managed thread id and on who wins the gate. The instance
 /// is for liveness and quality, not replay. Use <see cref="Random.Create(ulong)"/> when a
 /// sequence must be replayable.</para>
-/// <para><b>Lifecycle.</b> <see cref="Complete"/> refuses new draws and is idempotent;
-/// in-flight draws finish. <see cref="DrainAsync"/> completes and then waits for the
-/// in-flight draws; <see cref="Dispose"/> and <see cref="DisposeAsync"/> do the same and then
-/// stop accepting calls for good. After <see cref="Complete"/> or disposal every draw throws
+/// <para><b>Lifecycle.</b> <see cref="Dispose"/> waits a bounded spin budget for in-flight draws
+/// and stops accepting calls for good. After disposal every draw throws
 /// <see cref="ObjectDisposedException"/>.</para>
 /// </remarks>
-public sealed class ConcurrentRandom : IDisposable, IAsyncDisposable
+public sealed class ConcurrentRandom : IDisposable
 {
     private const int LifecycleRunning = 0;
-    private const int LifecycleCompleted = 1;
-    private const int LifecycleDisposed = 2;
-
-    /// <summary>Iteration count after which <see cref="AdaptiveSpinBackoff"/> escalates to <see cref="Thread.Sleep(int)"/>.</summary>
-    private const int AsyncHandoffThreshold = 30;
+    private const int LifecycleDisposed = 1;
 
     /// <summary>Bounded spin budget of the synchronous dispose path, in backoff iterations.</summary>
     private const int DisposeSpinBudget = 64;
@@ -487,45 +481,7 @@ public sealed class ConcurrentRandom : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// Refuses new draws. Idempotent, and inert once the instance has been disposed. Draws
-    /// that already hold a stripe finish normally.
-    /// </summary>
-    public void Complete() => Interlocked.CompareExchange(ref _lifecycle, LifecycleCompleted, LifecycleRunning);
-
-    /// <summary>
-    /// Completes the instance and waits until every in-flight draw has released its stripe.
-    /// </summary>
-    /// <param name="cancellationToken">Cancels the wait; the instance stays completed.</param>
-    /// <returns>A task that completes once no draw is in flight.</returns>
-    public async ValueTask DrainAsync(CancellationToken cancellationToken = default)
-    {
-        Complete();
-
-        if (Volatile.Read(ref _activeDraws) == 0)
-        {
-            return;
-        }
-
-        AdaptiveSpinBackoff.Initialize(out int backoffState);
-        while (Volatile.Read(ref _activeDraws) != 0)
-        {
-            AdaptiveSpinBackoff.Advance(ref backoffState);
-
-            if (backoffState < AsyncHandoffThreshold)
-            {
-                continue;
-            }
-
-            // The policy has escalated to Thread.Sleep(1): hand the wait back to the pool so a
-            // long-lived holder cannot pin this thread, then restart the escalation.
-            AdaptiveSpinBackoff.Reset(ref backoffState);
-            cancellationToken.ThrowIfCancellationRequested();
-            await Task.Yield();
-        }
-    }
-
-    /// <summary>
-    /// Completes the instance, waits a bounded spin budget for the in-flight draws and stops
+    /// Waits a bounded spin budget for the in-flight draws and stops
     /// accepting calls for good. Idempotent.
     /// </summary>
     /// <remarks>
@@ -544,14 +500,6 @@ public sealed class ConcurrentRandom : IDisposable, IAsyncDisposable
         {
             AdaptiveSpinBackoff.Advance(ref backoffState);
         }
-    }
-
-    /// <summary>Completes the instance, drains the in-flight draws asynchronously, then disposes.</summary>
-    /// <returns>A task that completes once no draw is in flight and the instance is disposed.</returns>
-    public async ValueTask DisposeAsync()
-    {
-        await DrainAsync().ConfigureAwait(false);
-        Dispose();
     }
 
     /// <summary>

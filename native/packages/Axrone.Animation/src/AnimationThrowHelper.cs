@@ -96,7 +96,7 @@ public static class AnimationThrowHelper
     [StackTraceHidden]
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static void ThrowRigEmptyBoneName(int index) =>
-        throw new ValidationException(AnimationErrorCode.ValidationRigDuplicateBoneName, $"Bone {index} has empty name.");
+        throw new ValidationException(AnimationErrorCode.ValidationRigEmptyBoneName, $"Bone {index} has empty name.");
 
     /// <summary>Throws on a duplicate bone name.</summary>
     [DoesNotReturn]

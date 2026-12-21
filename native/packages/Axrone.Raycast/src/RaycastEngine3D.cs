@@ -202,14 +202,17 @@ public sealed class RaycastEngine3D : IDisposable
         var state = new QueryState3D(_entries, s_visited3D!, queryId, in query, results, false, default);
         if (_grid is not null)
         {
-            _grid.Raycast(in ray, query.MaxDistance, ref state);
+            _grid.RaycastBounded(in ray, query.MaxDistance, ref state);
         }
         else
         {
             _octree!.QueryRay(in ray, query.MaxDistance, ref state);
         }
 
-        TraversePlanes(ref state);
+        if (_planeSlots.Count > 0)
+        {
+            TraversePlanes(ref state);
+        }
         int count = state.Finish();
 
         Statistics.RecordQuery(count > 0);
@@ -538,7 +541,7 @@ public sealed class RaycastEngine3D : IDisposable
         public bool IsPlane;
     }
 
-    private ref struct QueryState3D : ISpatialHashItemVisitor<int>, IRaycastVisitor<int>, IOctreeVisitor<int>
+    private ref struct QueryState3D : ISpatialHashBoundedVisitor<int>, IRaycastVisitor<int>, IOctreeVisitor<int>
     {
         private readonly ShapeEntry3D[] _entries;
         private readonly int[] _visited;
@@ -646,6 +649,8 @@ public sealed class RaycastEngine3D : IDisposable
             _results[_count++] = hit;
             return !_stopAtFirst && _count < _maxHits;
         }
+
+        public readonly float MaxDistance => _closestOnly ? MathF.Min(_maxDistance, _bestDistance) : _maxDistance;
 
         public bool OnHit(OctreeHandle handle, in Aabb3D bounds, in int value, Distance distance) => OnItem(value);
 

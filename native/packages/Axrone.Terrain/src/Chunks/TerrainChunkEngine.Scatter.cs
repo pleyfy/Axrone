@@ -6,7 +6,7 @@ namespace Axrone.Terrain;
 /// candidate budget depends only on the chunk, and the output is independent of the caller's
 /// destination length.
 /// </summary>
-public partial class TerrainEngine<TSurface, TBackoff, TObserver>
+public partial class TerrainEngine<TSurface, TObserver>
 {
     private static readonly int FoliageCandidatesPerChunk =
         (int)MathF.Ceiling(TerrainChunkLayout.VertexCount * TerrainLimits.FoliageCandidatesPerTexel);

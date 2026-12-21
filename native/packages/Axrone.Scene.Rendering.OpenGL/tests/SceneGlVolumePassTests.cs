@@ -7,7 +7,7 @@ using FluentAssertions;
 using Xunit;
 
 /// <summary>
-/// Covers Material Contract v2 multi-pass plans reaching the fixed-function state:
+/// Covers Material Contract multi-pass plans reaching the fixed-function state:
 /// the volume raymarch pass must own its depth, cull, and blend overrides, and an
 /// extended PBR plan must enable blending only on the passes that ask for it.
 /// </summary>
@@ -42,7 +42,7 @@ public sealed class SceneGlVolumePassTests
             fixture.Assets.CreateId<MaterialAssetTag>("material/volume"),
             fixture.Shader.Id,
             new SceneMaterialSurface(),
-            MaterialContractV2.BuildPassesFromPlan(MaterialModelId.Volume));
+            MaterialContract.BuildPassesFromPlan(MaterialModelId.Volume));
         SceneGlMaterial material = new(definition, shader, []);
         SceneRenderPassDefinition pass = new(
             fixture.Assets.CreateId<RenderPassAssetTag>("volume-raymarch"),
@@ -66,7 +66,7 @@ public sealed class SceneGlVolumePassTests
             fixture.Assets.CreateId<MaterialAssetTag>("material/pbr-extended"),
             fixture.Shader.Id,
             new SceneMaterialSurface(),
-            MaterialContractV2.BuildPassesFromPlan(MaterialModelId.Pbr));
+            MaterialContract.BuildPassesFromPlan(MaterialModelId.Pbr));
         SceneGlMaterial material = new(definition, shader, []);
 
         SceneGlDrawExecutor.ApplyState(
@@ -125,7 +125,7 @@ public sealed class SceneGlVolumePassTests
     [Fact]
     public void IsPassEnabled_SkipsRefractionAndSubsurfaceWhenGatingUniformIsZero()
     {
-        SceneMaterialPass[] passes = MaterialContractV2.BuildPassesFromPlan(MaterialModelId.Pbr);
+        SceneMaterialPass[] passes = MaterialContract.BuildPassesFromPlan(MaterialModelId.Pbr);
         SceneMaterialPass refraction = passes.Single(pass => pass.Id == "refraction-copy");
         SceneMaterialPass subsurface = passes.Single(pass => pass.Id == "sss-blur");
 

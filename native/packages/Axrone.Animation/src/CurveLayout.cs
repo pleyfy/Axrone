@@ -14,6 +14,11 @@ namespace Axrone.Animation;
 /// </summary>
 public sealed class CurveLayout
 {
+    private static readonly Dictionary<CurveId, int> s_emptySlots = [];
+
+    /// <summary>Shared layout with no mapped curves.</summary>
+    public static CurveLayout Empty { get; } = new(s_emptySlots);
+
     /// <summary>Backing slot table, shared by reference with the authoring code.</summary>
     public IReadOnlyDictionary<CurveId, int> Slots { get; }
 

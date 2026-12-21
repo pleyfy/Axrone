@@ -39,6 +39,12 @@ public interface IMatrixStorage3x3<TSelf>
     bool TryCopyTo(Span<float> destination);
 }
 
+/// <remarks>
+/// Fields are intentionally public and mutable (interop ergonomics, matching
+/// <c>System.Numerics.Matrix4x4</c>). Do not mutate an instance while it is
+/// used as a hash-based collection key: <see cref="GetHashCode"/> reflects
+/// the current field values.
+/// </remarks>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct Mat3 :
     IEquatable<Mat3>,
@@ -307,7 +313,7 @@ public struct Mat3 :
         (M12 * ((M21 * M33) - (M23 * M31))) +
         (M13 * ((M21 * M32) - (M22 * M31)));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public readonly bool Invert(out Mat3 result)
     {
         float a11 = (M22 * M33) - (M23 * M32);
@@ -316,7 +322,12 @@ public struct Mat3 :
 
         float det = (M11 * a11) + (M12 * a12) + (M13 * a13);
 
-        if (MathF.Abs(det) <= 1e-30f)
+        // Scale-invariant singularity guard (Hadamard bound in double).
+        double detD = det;
+        double row0Sq = ((double)M11 * M11) + ((double)M12 * M12) + ((double)M13 * M13);
+        double row1Sq = ((double)M21 * M21) + ((double)M22 * M22) + ((double)M23 * M23);
+        double row2Sq = ((double)M31 * M31) + ((double)M32 * M32) + ((double)M33 * M33);
+        if (!float.IsFinite(det) || (detD * detD) <= (1e-12 * row0Sq * row1Sq * row2Sq))
         {
             result = default;
             return false;
@@ -413,14 +424,14 @@ public struct Mat3 :
         ref float r = ref Unsafe.AsRef(in right.M11);
         ref float dst = ref result.M11;
 
-        if (Vector256.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated)
         {
             (Vector256.LoadUnsafe(ref l, 0) + Vector256.LoadUnsafe(ref r, 0)).StoreUnsafe(ref dst, 0);
             Unsafe.Add(ref dst, 8) = Unsafe.Add(ref l, 8) + Unsafe.Add(ref r, 8);
             return result;
         }
 
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             (Vector128.LoadUnsafe(ref l, 0) + Vector128.LoadUnsafe(ref r, 0)).StoreUnsafe(ref dst, 0);
             (Vector128.LoadUnsafe(ref l, 4) + Vector128.LoadUnsafe(ref r, 4)).StoreUnsafe(ref dst, 4);
@@ -443,14 +454,14 @@ public struct Mat3 :
         ref float r = ref Unsafe.AsRef(in right.M11);
         ref float dst = ref result.M11;
 
-        if (Vector256.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated)
         {
             (Vector256.LoadUnsafe(ref l, 0) - Vector256.LoadUnsafe(ref r, 0)).StoreUnsafe(ref dst, 0);
             Unsafe.Add(ref dst, 8) = Unsafe.Add(ref l, 8) - Unsafe.Add(ref r, 8);
             return result;
         }
 
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             (Vector128.LoadUnsafe(ref l, 0) - Vector128.LoadUnsafe(ref r, 0)).StoreUnsafe(ref dst, 0);
             (Vector128.LoadUnsafe(ref l, 4) - Vector128.LoadUnsafe(ref r, 4)).StoreUnsafe(ref dst, 4);
@@ -506,7 +517,7 @@ public struct Mat3 :
         ref float l = ref Unsafe.AsRef(in left.M11);
         ref float dst = ref result.M11;
 
-        if (Vector256.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated)
         {
             Vector256<float> s = Vector256.Create(scalar);
             (Vector256.LoadUnsafe(ref l, 0) * s).StoreUnsafe(ref dst, 0);
@@ -514,7 +525,7 @@ public struct Mat3 :
             return result;
         }
 
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             Vector128<float> s = Vector128.Create(scalar);
             (Vector128.LoadUnsafe(ref l, 0) * s).StoreUnsafe(ref dst, 0);
@@ -570,7 +581,7 @@ public struct Mat3 :
         ref float bRef = ref Unsafe.AsRef(in b.M11);
         ref float dst = ref result.M11;
 
-        if (Vector256.IsHardwareAccelerated && SimdRow32.IsFusedMultiplyAddSupported)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated && SimdRow32.IsFusedMultiplyAddSupported)
         {
             Vector256<float> amt256 = Vector256.Create(amount);
             Vector256<float> a0 = Vector256.LoadUnsafe(ref aRef, 0);
@@ -581,7 +592,7 @@ public struct Mat3 :
             return result;
         }
 
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             Vector128<float> amt128 = Vector128.Create(amount);
             if (SimdRow32.IsFusedMultiplyAddSupported)

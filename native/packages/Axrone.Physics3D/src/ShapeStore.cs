@@ -419,13 +419,60 @@ public sealed class ShapeStore
         ArgumentNullException.ThrowIfNull(bodies);
         ArgumentNullException.ThrowIfNull(tree);
         ref BodyState body = ref bodies.Slot(bodyId);
-        int current = body.FirstShape;
+        SyncBodyShapes(bodies, tree, body.FirstShape);
+    }
+
+    /// <summary>Refreshes every shape in a body's shape chain without re-validating the body id.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void SyncBodyShapes<TStrategy, TMetrics>(
+        BodyStore bodies,
+        DynamicAabbTree<ShapeId, TStrategy, TMetrics> tree,
+        int firstShape)
+        where TStrategy : struct, ISpatialPartitionStrategy
+        where TMetrics : struct, ISpatialMetricsSink
+    {
+        int current = firstShape;
         while (current != -1)
         {
             RefreshWorld(bodies, current);
             ref ShapeRecord shape = ref _shapes[current];
             tree.Update(shape.TreeItem, in shape.WorldAabb);
             current = shape.NextShape;
+        }
+    }
+
+    /// <summary>
+    /// Refreshes every shape's world frame/bounds at t=0 while updating the broadphase tree
+    /// with the swept AABB over <paramref name="travel"/> for single-broadphase CCD.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void SyncBodySwept<TStrategy, TMetrics>(
+        BodyStore bodies,
+        DynamicAabbTree<ShapeId, TStrategy, TMetrics> tree,
+        int firstShape,
+        in Vec3 travel)
+        where TStrategy : struct, ISpatialPartitionStrategy
+        where TMetrics : struct, ISpatialMetricsSink
+    {
+        int current = firstShape;
+        while (current != -1)
+        {
+            RefreshWorld(bodies, current);
+            ref ShapeRecord shape = ref _shapes[current];
+            Aabb3D endBox = new(shape.WorldAabb.Min + travel, shape.WorldAabb.Max + travel);
+            Aabb3D swept = Aabb3D.CreateMerged(in shape.WorldAabb, in endBox);
+            tree.Update(shape.TreeItem, in swept);
+            current = shape.NextShape;
+        }
+    }
+
+    /// <summary>Refreshes a single shape's world frame and bounds without touching the broadphase tree.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void RefreshShape(BodyStore bodies, ShapeId id)
+    {
+        if (IsValid(id))
+        {
+            RefreshWorld(bodies, id.ToIndex());
         }
     }
 

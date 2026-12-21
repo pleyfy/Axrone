@@ -77,8 +77,8 @@ public sealed class TerrainArchitectureTests
     [Fact]
     public void BuilderBuildsAWorkingEngine()
     {
-        using TerrainEngine<FastFbmSurfaceEvaluator, AdaptiveSpinBackoff, NoOpLifecyclePolicy> engine =
-            new TerrainEngineBuilder<FastFbmSurfaceEvaluator, AdaptiveSpinBackoff, NoOpLifecyclePolicy>()
+        using TerrainEngine<FastFbmSurfaceEvaluator, NoOpLifecyclePolicy> engine =
+            new TerrainEngineBuilder<FastFbmSurfaceEvaluator, NoOpLifecyclePolicy>()
                 .WithSurface(default)
                 .WithCellSize(1f)
                 .WithMaxHeight(10f)
@@ -94,8 +94,8 @@ public sealed class TerrainArchitectureTests
     public void LifecycleObserverReceivesMountAndUnmount()
     {
         CountingObserver.Reset();
-        using TerrainEngine<FastFbmSurfaceEvaluator, AdaptiveSpinBackoff, CountingObserver> engine =
-            new TerrainEngineBuilder<FastFbmSurfaceEvaluator, AdaptiveSpinBackoff, CountingObserver>()
+        using TerrainEngine<FastFbmSurfaceEvaluator, CountingObserver> engine =
+            new TerrainEngineBuilder<FastFbmSurfaceEvaluator, CountingObserver>()
                 .WithSurface(default)
                 .WithPoolCapacity(2)
                 .Build();
@@ -118,44 +118,15 @@ public sealed class TerrainArchitectureTests
     }
 
     [Fact]
-    public void TerminalFaultIsRethrownByLaterCalls()
+    public void DisposeReleasesTheEngine()
     {
-        using TerrainEngine<FastFbmSurfaceEvaluator, AdaptiveSpinBackoff, NoOpLifecyclePolicy> engine =
-            new TerrainEngineBuilder<FastFbmSurfaceEvaluator, AdaptiveSpinBackoff, NoOpLifecyclePolicy>()
-                .WithSurface(default)
-                .Build();
-
-        engine.Complete(new InvalidOperationException("boom"));
-
-        engine.Invoking(e => e.SampleElevation(1f, 1f))
-            .Should().Throw<InvalidOperationException>()
-            .WithMessage("boom");
-    }
-
-    [Fact]
-    public async Task DrainAsyncCompletesAfterCompletion()
-    {
-        using TerrainEngine<FastFbmSurfaceEvaluator, AdaptiveSpinBackoff, NoOpLifecyclePolicy> engine =
-            new TerrainEngineBuilder<FastFbmSurfaceEvaluator, AdaptiveSpinBackoff, NoOpLifecyclePolicy>()
-                .WithSurface(default)
-                .Build();
-
-        await engine.DrainAsync();
-
-        engine.Invoking(e => e.SampleElevation(1f, 1f))
-            .Should().Throw<ObjectDisposedException>();
-    }
-
-    [Fact]
-    public async Task DisposeAsyncReleasesTheEngine()
-    {
-        var engine = new TerrainEngineBuilder<FastFbmSurfaceEvaluator, AdaptiveSpinBackoff, NoOpLifecyclePolicy>()
+        var engine = new TerrainEngineBuilder<FastFbmSurfaceEvaluator, NoOpLifecyclePolicy>()
             .WithSurface(default)
             .WithPoolCapacity(2)
             .Build();
         engine.CommitChunk(new TerrainChunkCoord(0, 0));
 
-        await engine.DisposeAsync();
+        engine.Dispose();
 
         engine.Invoking(e => e.ChunkCount).Should().Throw<ObjectDisposedException>();
     }

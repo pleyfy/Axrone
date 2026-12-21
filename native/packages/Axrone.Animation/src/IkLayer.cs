@@ -1,5 +1,7 @@
 namespace Axrone.Animation;
 
+using System.Collections.Frozen;
+
 /// <summary>IK solver selected per job.</summary>
 public enum IkSolverKind
 {
@@ -94,7 +96,7 @@ public sealed class AnimationIkLayer
 
     private readonly Rig _rig;
     private readonly CompiledJob[] _jobs;
-    private readonly Dictionary<IkJobId, int> _indexById;
+    private readonly FrozenDictionary<IkJobId, int> _indexById;
     private readonly Vec3[] _fabrikScratch;
 
     /// <summary>Creates a compiled IK layer over a rig.</summary>
@@ -121,13 +123,13 @@ public sealed class AnimationIkLayer
         Id = id;
         Weight = weight;
         _jobs = new CompiledJob[jobs.Length];
-        _indexById = new Dictionary<IkJobId, int>(jobs.Length);
+        var indexById = new Dictionary<IkJobId, int>(jobs.Length);
         int maxChainLength = 0;
 
         for (int i = 0; i < jobs.Length; i++)
         {
             AnimationIkJob job = jobs[i];
-            if (!_indexById.TryAdd(job.Id, i))
+            if (!indexById.TryAdd(job.Id, i))
             {
                 AnimationThrowHelper.ThrowValidation(
                     AnimationErrorCode.ValidationInvalidArgument,
@@ -219,6 +221,7 @@ public sealed class AnimationIkLayer
             };
         }
 
+        _indexById = indexById.ToFrozenDictionary();
         _fabrikScratch = maxChainLength > 0 ? new Vec3[maxChainLength] : [];
     }
 

@@ -1299,6 +1299,30 @@ public sealed class JointStore
     /// <summary>Internal table access for the solver; validated.</summary>
     internal ref SpringJointData Spring(int slot) => ref _spring[slot];
 
+    /// <summary>Live distance joint count for solver fast paths.</summary>
+    internal int DistanceCount => _distanceCount;
+
+    /// <summary>Live ball-socket joint count for solver fast paths.</summary>
+    internal int BallSocketCount => _ballSocketCount;
+
+    /// <summary>Live weld joint count for solver fast paths.</summary>
+    internal int WeldCount => _weldCount;
+
+    /// <summary>Live hinge joint count for solver fast paths.</summary>
+    internal int HingeCount => _hingeCount;
+
+    /// <summary>Live prismatic joint count for solver fast paths.</summary>
+    internal int PrismaticCount => _prismaticCount;
+
+    /// <summary>Live cone-twist joint count for solver fast paths.</summary>
+    internal int ConeTwistCount => _coneTwistCount;
+
+    /// <summary>Live configurable joint count for solver fast paths.</summary>
+    internal int ConfigurableCount => _configurableCount;
+
+    /// <summary>Live spring joint count for solver fast paths.</summary>
+    internal int SpringCount => _springCount;
+
     /// <summary>Table length for solver iteration.</summary>
     internal int DistanceCapacity => _distance.Length;
 

@@ -310,26 +310,4 @@ public class BvhPipelineTests
         Action again = () => pipeline.Dispose();
         again.Should().NotThrow();
     }
-
-    [Fact]
-    public void Complete_Fault_Rethrows()
-    {
-        var pipeline = TwoTrianglePipeline();
-        pipeline.Complete(new InvalidOperationException("boom"));
-
-        Ray ray = UnitRay(new Vec3(0.1f, 0.1f, 0), new Vec3(0, 0, 1));
-        Action traverse = () => pipeline.Raycast(in ray);
-
-        traverse.Should().Throw<InvalidOperationException>().WithMessage("boom");
-    }
-
-    [Fact]
-    public async Task DrainAsync_Settles()
-    {
-        using var pipeline = TwoTrianglePipeline();
-
-        await pipeline.DrainAsync();
-
-        pipeline.IsOperational.Should().BeFalse();
-    }
 }

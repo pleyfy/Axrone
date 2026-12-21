@@ -169,23 +169,23 @@ public readonly partial struct Aabb3D : IEquatable<Aabb3D>
     /// <param name="other">The candidate overlapping box.</param>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public bool Overlaps(in Aabb3D other) =>
-        Min.X <= other.Max.X &&
-        Max.X >= other.Min.X &&
-        Min.Y <= other.Max.Y &&
-        Max.Y >= other.Min.Y &&
-        Min.Z <= other.Max.Z &&
-        Max.Z >= other.Min.Z;
+        (_min.X <= other._max.X) &
+        (_max.X >= other._min.X) &
+        (_min.Y <= other._max.Y) &
+        (_max.Y >= other._min.Y) &
+        (_min.Z <= other._max.Z) &
+        (_max.Z >= other._min.Z);
 
     /// <summary>Determines whether the other box lies wholly inside this one; shared boundaries count as inside.</summary>
     /// <param name="other">The candidate inner box.</param>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public bool Contains(in Aabb3D other) =>
-        other.Min.X >= Min.X &&
-        other.Max.X <= Max.X &&
-        other.Min.Y >= Min.Y &&
-        other.Max.Y <= Max.Y &&
-        other.Min.Z >= Min.Z &&
-        other.Max.Z <= Max.Z;
+        (other._min.X >= _min.X) &
+        (other._max.X <= _max.X) &
+        (other._min.Y >= _min.Y) &
+        (other._max.Y <= _max.Y) &
+        (other._min.Z >= _min.Z) &
+        (other._max.Z <= _max.Z);
 
     /// <summary>Classifies the relationship between the two boxes in one pass over the axes.</summary>
     /// <param name="other">The candidate box to classify against this one.</param>

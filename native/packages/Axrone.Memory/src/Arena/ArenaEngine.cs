@@ -9,20 +9,14 @@ namespace Axrone.Memory.Arena;
 /// ceiling pinned to the initial size.
 /// </summary>
 /// <typeparam name="TGrowth">Chunk growth policy.</typeparam>
-/// <typeparam name="TBackoff">Contention backoff policy.</typeparam>
-/// <typeparam name="TMetrics">Chunk lifetime metrics sink.</typeparam>
-public class Arena<TGrowth, TBackoff, TMetrics> : IMemoryArena
+public class Arena<TGrowth> : IMemoryArena
     where TGrowth : struct, IArenaGrowthPolicy
-    where TBackoff : struct, ISpinBackoff
-    where TMetrics : struct, IArenaMetricsSink
 {
     private static class StateConstants
     {
         public const int Active = 0;
         public const int Reclaiming = 1;
-        public const int Draining = 2;
-        public const int Faulted = 3;
-        public const int Disposed = 4;
+        public const int Disposed = 2;
     }
 
     private const nuint ChunkHeaderSize = 64;
@@ -33,7 +27,6 @@ public class Arena<TGrowth, TBackoff, TMetrics> : IMemoryArena
     private nint _chunksHead;
     private nint _standbyHead;
     private long _totalCommitted;
-    private ExceptionDispatchInfo? _faultInfo;
 
     /// <inheritdoc/>
     public ByteSize TotalCommittedBytes => new((nuint)Volatile.Read(ref _totalCommitted));
@@ -134,7 +127,7 @@ public class Arena<TGrowth, TBackoff, TMetrics> : IMemoryArena
             ChunkNode* chunk = (ChunkNode*)Volatile.Read(ref _state.ActiveChunk);
             if (chunk != null)
             {
-                TBackoff.Initialize(out int spinCount);
+                AdaptiveSpinBackoff.Initialize(out int spinCount);
                 nuint reqBytes = byteCount.Value;
                 nuint alignMask = (nuint)alignment.Value - 1;
 
@@ -159,7 +152,7 @@ public class Arena<TGrowth, TBackoff, TMetrics> : IMemoryArena
                             return AllocationResult.Succeeded(new ArenaAllocationHandle((byte*)alignedAddr, byteCount));
                         }
 
-                        TBackoff.Advance(ref spinCount);
+                        AdaptiveSpinBackoff.Advance(ref spinCount);
                         continue;
                     }
 
@@ -192,7 +185,9 @@ public class Arena<TGrowth, TBackoff, TMetrics> : IMemoryArena
 
         if (result.Status == AllocationStatus.ArenaInactive)
         {
-            ThrowHelper.ThrowNotActive(Volatile.Read(ref _state.LifecycleState), _faultInfo);
+            int state = Volatile.Read(ref _state.LifecycleState);
+            ObjectDisposedException.ThrowIf(state == StateConstants.Disposed, this);
+            ThrowHelper.ThrowNotActive(state, null);
         }
 
         ThrowHelper.ThrowInvalidOperationException("Unrecognized allocation outcome.");
@@ -270,7 +265,7 @@ public class Arena<TGrowth, TBackoff, TMetrics> : IMemoryArena
 
     /// <inheritdoc/>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ArenaScope<TGrowth, TBackoff, TMetrics> CreateScope() => new(this);
+    public ArenaScope<TGrowth> CreateScope() => new(this);
 
     /// <inheritdoc/>
     public unsafe void Rewind(ArenaMarker marker)
@@ -362,71 +357,9 @@ public class Arena<TGrowth, TBackoff, TMetrics> : IMemoryArena
     }
 
     /// <inheritdoc/>
-    public void Complete(Exception? error = null)
-    {
-        lock (_sync)
-        {
-            int state = _state.LifecycleState;
-            if (state == StateConstants.Disposed) return;
-
-            if (error != null)
-            {
-                _faultInfo = ExceptionDispatchInfo.Capture(error);
-                Volatile.Write(ref _state.LifecycleState, StateConstants.Faulted);
-            }
-            else if (state == StateConstants.Active || state == StateConstants.Reclaiming)
-            {
-                Volatile.Write(ref _state.LifecycleState, StateConstants.Draining);
-            }
-        }
-    }
-
-    /// <inheritdoc/>
-    public async ValueTask DrainAsync(CancellationToken cancellationToken = default)
-    {
-        lock (_sync)
-        {
-            if (_state.LifecycleState == StateConstants.Active)
-            {
-                Volatile.Write(ref _state.LifecycleState, StateConstants.Draining);
-            }
-        }
-
-        int spin = 0;
-        while (Volatile.Read(ref _state.ActiveLeases) > 0)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (spin < 16)
-            {
-                Thread.SpinWait(1 << Math.Min(spin, 6));
-                spin++;
-            }
-            else
-            {
-                await Task.Yield();
-            }
-        }
-    }
-
-    /// <inheritdoc/>
     public void Dispose()
     {
         Dispose(true);
-        GC.SuppressFinalize(this);
-    }
-
-    /// <inheritdoc/>
-    public async ValueTask DisposeAsync()
-    {
-        int prev = Interlocked.Exchange(ref _state.LifecycleState, StateConstants.Disposed);
-        if (prev == StateConstants.Disposed) return;
-
-        await DrainAsync(CancellationToken.None).ConfigureAwait(false);
-
-        lock (_sync)
-        {
-            FreeAllAllocatedNodes();
-        }
         GC.SuppressFinalize(this);
     }
 
@@ -550,7 +483,6 @@ public class Arena<TGrowth, TBackoff, TMetrics> : IMemoryArena
         _standbyHead = (nint)standby;
 
         Volatile.Write(ref _state.ActiveChunk, (IntPtr)first);
-        TMetrics.OnReset(new ByteSize(reclaimed));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -559,7 +491,8 @@ public class Arena<TGrowth, TBackoff, TMetrics> : IMemoryArena
         int state = Volatile.Read(ref _state.LifecycleState);
         if (state != StateConstants.Active)
         {
-            ThrowHelper.ThrowNotActive(state, _faultInfo);
+            ObjectDisposedException.ThrowIf(state == StateConstants.Disposed, this);
+            ThrowHelper.ThrowNotActive(state, null);
         }
     }
 
@@ -615,7 +548,6 @@ public class Arena<TGrowth, TBackoff, TMetrics> : IMemoryArena
         byte* memory = (byte*)NativeMemory.AlignedAlloc(totalBytes, HardwareCacheAlignment);
         if (memory == null)
         {
-            TMetrics.OnAllocationFailed(new ByteSize(capacity));
             return null;
         }
 
@@ -634,7 +566,6 @@ public class Arena<TGrowth, TBackoff, TMetrics> : IMemoryArena
         header->CommittedAllocationSize = totalBytes;
 
         Interlocked.Add(ref _totalCommitted, (long)totalBytes);
-        TMetrics.OnChunkAllocated(new ByteSize(capacity));
 
         return header;
     }
@@ -648,7 +579,6 @@ public class Arena<TGrowth, TBackoff, TMetrics> : IMemoryArena
         NativeMemory.AlignedFree(chunk);
 
         Interlocked.Add(ref _totalCommitted, -(long)allocSize);
-        TMetrics.OnChunkFreed(new ByteSize(cap));
     }
 
     private unsafe void FreeAllAllocatedNodes()
@@ -689,8 +619,8 @@ public class Arena<TGrowth, TBackoff, TMetrics> : IMemoryArena
     }
 }
 
-/// <summary>The default arena: geometric growth, adaptive backoff, no metrics.</summary>
-public sealed class Arena : Arena<GeometricGrowthPolicy, AdaptiveSpinBackoff, NullMetricsSink>
+/// <summary>The default arena: geometric growth.</summary>
+public sealed class Arena : Arena<GeometricGrowthPolicy>
 {
     /// <summary>Creates an arena with the given tuning.</summary>
     public Arena(ArenaOptions options = default) : base(options) { }
@@ -698,19 +628,15 @@ public sealed class Arena : Arena<GeometricGrowthPolicy, AdaptiveSpinBackoff, Nu
 
 /// <summary>Scope guard that rewinds the arena to its entry marker on dispose.</summary>
 /// <typeparam name="TGrowth">Chunk growth policy.</typeparam>
-/// <typeparam name="TBackoff">Contention backoff policy.</typeparam>
-/// <typeparam name="TMetrics">Chunk lifetime metrics sink.</typeparam>
-public readonly ref struct ArenaScope<TGrowth, TBackoff, TMetrics>
+public readonly ref struct ArenaScope<TGrowth>
     where TGrowth : struct, IArenaGrowthPolicy
-    where TBackoff : struct, ISpinBackoff
-    where TMetrics : struct, IArenaMetricsSink
 {
-    private readonly Arena<TGrowth, TBackoff, TMetrics> _arena;
+    private readonly Arena<TGrowth> _arena;
     private readonly ArenaMarker _marker;
 
     /// <summary>Opens a scope over <paramref name="arena"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal ArenaScope(Arena<TGrowth, TBackoff, TMetrics> arena)
+    internal ArenaScope(Arena<TGrowth> arena)
     {
         _arena = arena;
         _marker = arena.CreateMarker();

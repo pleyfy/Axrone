@@ -1,5 +1,7 @@
 namespace Axrone.Animation;
 
+using System.Threading.Tasks;
+
 /// <summary>Layer composition mode.</summary>
 public enum LayerMode
 {
@@ -22,8 +24,14 @@ public sealed class AnimationLayer
     /// <summary>Composition mode.</summary>
     public LayerMode Mode { get; init; } = LayerMode.Override;
 
-    /// <summary>Layer weight.</summary>
-    public float Weight { get; set; } = 1.0f;
+    private float _weight = 1.0f;
+
+    /// <summary>Layer weight, sanitized to the unit interval (NaN maps to zero).</summary>
+    public float Weight
+    {
+        get => _weight;
+        set => _weight = float.IsFinite(value) ? Math.Clamp(value, 0.0f, 1.0f) : 0.0f;
+    }
 
     /// <summary>Optional bone mask (null includes everything).</summary>
     public AnimationMask? BoneMask { get; init; }
@@ -67,9 +75,11 @@ public sealed class AnimationLayer
 public sealed class AnimationController : IDisposable
 {
     private readonly List<AnimationLayer> _layers = new();
+    private readonly HashSet<AnimationLayer> _layerSet = new(ReferenceEqualityComparer.Instance);
     private readonly List<AnimationMontage> _montages = new();
     private readonly CurveLayout _curveLayout;
     private int _montageSequence;
+    private bool _disposed;
 
     /// <summary>Driven rig.</summary>
     public Rig Rig { get; }
@@ -88,12 +98,11 @@ public sealed class AnimationController : IDisposable
     {
         ArgumentNullException.ThrowIfNull(rig);
         ArgumentNullException.ThrowIfNull(parameters);
-        ArgumentNullException.ThrowIfNull(curveLayout);
         Rig = rig;
         Parameters = parameters;
-        _curveLayout = curveLayout;
-        CurrentFrame = new AnimationFrame(rig.BoneCount, curveLayout);
-        Arena = new FrameArena(rig.BoneCount, curveLayout, arenaCapacity);
+        _curveLayout = curveLayout ?? CurveLayout.Empty;
+        CurrentFrame = new AnimationFrame(rig.BoneCount, _curveLayout);
+        Arena = new FrameArena(rig.BoneCount, _curveLayout, arenaCapacity);
         CurrentFrame.ResetToRest(rig);
     }
 
@@ -116,6 +125,7 @@ public sealed class AnimationController : IDisposable
     {
         ArgumentNullException.ThrowIfNull(layer);
         _layers.Add(layer);
+        _layerSet.Add(layer);
     }
 
     /// <summary>Layer count.</summary>
@@ -171,7 +181,8 @@ public sealed class AnimationController : IDisposable
         AddLayer(layer);
         var montage = new AnimationMontage(layer, clip.Duration, options);
         _montages.Add(montage);
-        BindAll();
+        // Only the new layer needs binding; BindAll would re-resolve every layer.
+        layer.Machine.Bind(new MotionBindingContext(Parameters, _curveLayout, Rig));
         return montage;
     }
 
@@ -187,6 +198,7 @@ public sealed class AnimationController : IDisposable
         {
             if (_montages[i].RemoveRequested)
             {
+                _layerSet.Remove(_montages[i].Layer);
                 _layers.Remove(_montages[i].Layer);
                 _montages.RemoveAt(i);
             }
@@ -200,7 +212,13 @@ public sealed class AnimationController : IDisposable
     public void Update(float deltaTime, ICollection<ClipEvent> outEvents, out Vec3 rootMotionDeltaPos, out Quat rootMotionDeltaRot)
     {
         ArgumentNullException.ThrowIfNull(outEvents);
-        long startTimestamp = Stopwatch.GetTimestamp();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!float.IsFinite(deltaTime) || deltaTime < 0.0f)
+        {
+            deltaTime = 0.0f;
+        }
+
+        long startTimestamp = AnimationTelemetry.LatencyEnabled ? Stopwatch.GetTimestamp() : 0;
         outEvents.Clear();
         Arena.Reset();
 
@@ -210,6 +228,7 @@ public sealed class AnimationController : IDisposable
             montage.Advance(deltaTime);
             if (montage.RemoveRequested)
             {
+                _layerSet.Remove(montage.Layer);
                 _layers.Remove(montage.Layer);
                 _montages.RemoveAt(i);
             }
@@ -220,7 +239,7 @@ public sealed class AnimationController : IDisposable
             AnimationLayer layer = _layers[i];
             if (layer.SyncSource is { } source &&
                 !ReferenceEquals(source, layer) &&
-                _layers.Contains(source))
+                _layerSet.Contains(source))
             {
                 layer.Machine.SyncFrom(source.Machine);
             }
@@ -229,15 +248,16 @@ public sealed class AnimationController : IDisposable
         for (int i = 0; i < _layers.Count; i++)
         {
             AnimationLayer layer = _layers[i];
-            if (layer.Weight <= 0.0f)
+            float layerWeight = FastMath.Clamp01(layer.Weight);
+            if (layerWeight <= 0.0f)
             {
                 continue;
             }
 
-            layer.Machine.Update(deltaTime, Parameters, outEvents, layer.Weight);
+            layer.Machine.Update(deltaTime, Parameters, outEvents, layerWeight);
         }
 
-        if (_layers.Count > 0 && _layers[0].Weight > 0.0f)
+        if (_layers.Count > 0 && FastMath.Clamp01(_layers[0].Weight) > 0.0f)
         {
             _layers[0].Machine.Evaluate(CurrentFrame, Arena, Rig, Parameters);
             ApplyIkLayers(_layers[0], CurrentFrame);
@@ -260,25 +280,67 @@ public sealed class AnimationController : IDisposable
             }
 
             AnimationFrame layerFrame = Arena.Alloc();
-            layer.Machine.Evaluate(layerFrame, Arena, Rig, Parameters);
-            ApplyIkLayers(layer, layerFrame);
-
-            if (layer.Mode == LayerMode.Override)
+            try
             {
-                BlendingKernels.BlendFrame(CurrentFrame, CurrentFrame, layerFrame, weight, layer.BoneMask);
-            }
-            else
-            {
-                BlendingKernels.ApplyAdditiveFrame(CurrentFrame, CurrentFrame, layerFrame, Rig, weight, layer.BoneMask, layer.AdditiveReference);
-            }
+                layer.Machine.Evaluate(layerFrame, Arena, Rig, Parameters);
+                ApplyIkLayers(layer, layerFrame);
 
-            Arena.Free();
+                if (layer.Mode == LayerMode.Override)
+                {
+                    BlendingKernels.BlendFrame(CurrentFrame, CurrentFrame, layerFrame, weight, layer.BoneMask);
+                }
+                else
+                {
+                    BlendingKernels.ApplyAdditiveFrame(CurrentFrame, CurrentFrame, layerFrame, Rig, weight, layer.BoneMask, layer.AdditiveReference);
+                }
+            }
+            finally
+            {
+                Arena.Free();
+            }
         }
 
         Parameters.ClearTriggers();
 
         AnimationTelemetry.RecordFrameEvaluated();
-        AnimationTelemetry.RecordEvaluationLatency(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+        if (AnimationTelemetry.LatencyEnabled)
+        {
+            AnimationTelemetry.RecordEvaluationLatency(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+        }
+    }
+
+    /// <summary>
+    /// Updates a set of independent controllers concurrently. Each controller
+    /// must appear once and own its parameter store and event list; sharing a
+    /// store or a controller between slots is a caller error. Results land in
+    /// the supplied spans at the controller's index.
+    /// </summary>
+    public static void UpdateAll(
+        IReadOnlyList<AnimationController> controllers,
+        float deltaTime,
+        IList<ICollection<ClipEvent>> eventLists,
+        Vec3[] rootMotionDeltas,
+        Quat[] rootMotionRotations)
+    {
+        ArgumentNullException.ThrowIfNull(controllers);
+        ArgumentNullException.ThrowIfNull(eventLists);
+        ArgumentNullException.ThrowIfNull(rootMotionDeltas);
+        ArgumentNullException.ThrowIfNull(rootMotionRotations);
+        int count = controllers.Count;
+        if (eventLists.Count != count || rootMotionDeltas.Length < count || rootMotionRotations.Length < count)
+        {
+            AnimationThrowHelper.ThrowValidation(
+                AnimationErrorCode.ValidationInvalidArgument,
+                $"Batch update needs {count} event lists and root-motion slots.");
+        }
+
+        if (count == 0)
+        {
+            return;
+        }
+
+        Parallel.For(0, count, index =>
+            controllers[index].Update(deltaTime, eventLists[index], out rootMotionDeltas[index], out rootMotionRotations[index]));
     }
 
     private static void ApplyIkLayers(AnimationLayer layer, AnimationFrame frame)
@@ -293,7 +355,15 @@ public sealed class AnimationController : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
         _montages.Clear();
+        _layers.Clear();
+        _layerSet.Clear();
         Arena.Reset();
         GC.SuppressFinalize(this);
     }

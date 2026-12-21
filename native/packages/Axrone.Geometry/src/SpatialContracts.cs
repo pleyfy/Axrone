@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 /// cannot invalidate an identity, a fat bound, or the tree shape, so a visibility pass
 /// and a simulation pass can be handed different contracts and stay independent of one
 /// another. Callers that only query stay decoupled from <see cref="ISpatialWriter{TUserData}"/>
-/// and <see cref="ISpatialLifecycle"/>.
+/// and <see cref="IDisposable"/>.
 /// </summary>
 /// <typeparam name="TUserData">Payload type stored alongside each item identity.</typeparam>
 public interface ISpatialReader<TUserData>
@@ -117,20 +117,4 @@ public interface ISpatialWriter<TUserData>
     /// <summary>Drops an item and frees its slot for reuse.</summary>
     /// <param name="itemId">The item to remove.</param>
     void Remove(SpatialItemId itemId);
-}
-
-/// <summary>
-/// Bulk-drain lifecycle for a tree that updates on a worker thread: <see cref="Complete"/>
-/// closes the submission stream and <see cref="DrainAsync"/> awaits the queued work, so a
-/// caller never has to expose its own synchronization primitives.
-/// </summary>
-public interface ISpatialLifecycle
-{
-    /// <summary>Closes the tree to further work, optionally recording the failure that ended it.</summary>
-    /// <param name="error">The failure that ended the stream, or <see langword="null"/> when it ended cleanly.</param>
-    void Complete(Exception? error = null);
-
-    /// <summary>Awaits every queued update.</summary>
-    /// <param name="cancellationToken">Token that abandons the wait; the queued work still runs.</param>
-    ValueTask DrainAsync(CancellationToken cancellationToken = default);
 }

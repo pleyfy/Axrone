@@ -23,9 +23,8 @@ public readonly record struct TerrainChunkInfo(
 /// queries run concurrently while commit/decommit stay exclusive. All public operations are
 /// safe under concurrent readers.
 /// </summary>
-public partial class TerrainEngine<TSurface, TBackoff, TObserver> : IDisposable, IAsyncDisposable
+public partial class TerrainEngine<TSurface, TObserver> : IDisposable
     where TSurface : struct, ISurfaceEvaluator<TSurface>
-    where TBackoff : struct, ISpinBackoff
     where TObserver : struct, IChunkLifecyclePolicy<TObserver>
 {
     private readonly TerrainEngineOptions _options;
@@ -33,14 +32,11 @@ public partial class TerrainEngine<TSurface, TBackoff, TObserver> : IDisposable,
     private readonly ContiguousSlabPool<TerrainChunkHeader> _pool;
     private readonly Dictionary<TerrainChunkCoord, ChunkEntry> _chunks;
     private readonly ReaderWriterLockSlim _gate;
-    private readonly Lock _lifecycleGate = new();
     private readonly float _chunkSpan;
     private uint _nextGeneration;
     private int _activeReaders;
     private int _disposeState;
-    private volatile bool _drained;
     private volatile bool _disposed;
-    private ExceptionDispatchInfo? _fault;
 
     /// <summary>Creates an engine and reserves its chunk slab pool.</summary>
     /// <param name="options">Engine configuration.</param>
@@ -406,49 +402,6 @@ public partial class TerrainEngine<TSurface, TBackoff, TObserver> : IDisposable,
         }
     }
 
-    /// <summary>Marks the engine as drained and optionally records a terminal fault.</summary>
-    /// <param name="error">Terminal error rethrown by later calls, or <see langword="null"/>.</param>
-    public void Complete(Exception? error = null)
-    {
-        lock (_lifecycleGate)
-        {
-            if (error is not null)
-            {
-                _fault = ExceptionDispatchInfo.Capture(error);
-            }
-
-            _drained = true;
-        }
-    }
-
-    /// <summary>Waits for in-flight readers to leave before returning.</summary>
-    /// <param name="cancellationToken">Cancels the wait.</param>
-    public async ValueTask DrainAsync(CancellationToken cancellationToken = default)
-    {
-        Complete();
-        TBackoff.Initialize(out int backoff);
-        while (Volatile.Read(ref _activeReaders) > 0)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            TBackoff.Advance(ref backoff);
-            await Task.Yield();
-        }
-    }
-
-    /// <inheritdoc/>
-    public async ValueTask DisposeAsync()
-    {
-        try
-        {
-            await DrainAsync().ConfigureAwait(false);
-        }
-        finally
-        {
-            Dispose();
-            GC.SuppressFinalize(this);
-        }
-    }
-
     /// <inheritdoc/>
     public void Dispose()
     {
@@ -466,7 +419,6 @@ public partial class TerrainEngine<TSurface, TBackoff, TObserver> : IDisposable,
         }
 
         _disposed = true;
-        Complete();
         _gate.EnterWriteLock();
         try
         {
@@ -612,8 +564,7 @@ public partial class TerrainEngine<TSurface, TBackoff, TObserver> : IDisposable,
 
     private void ThrowIfDisposed()
     {
-        _fault?.Throw();
-        ObjectDisposedException.ThrowIf(_disposed || _drained, this);
+        ObjectDisposedException.ThrowIf(_disposed, this);
     }
 
     private sealed class ChunkEntry

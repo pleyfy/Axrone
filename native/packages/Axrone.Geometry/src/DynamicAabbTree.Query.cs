@@ -1,5 +1,8 @@
 namespace Axrone.Geometry;
 
+/// <summary>Opaque subtree-pair work item produced by <c>ExpandPairSeeds</c> for parallel traversal.</summary>
+public readonly record struct BvhPairSeed(NodeIndex A, NodeIndex B);
+
 /// <summary>
 /// Query half of the dynamic AABB tree: overlap scans, ray casts, frustum culls,
 /// pair enumeration and k-nearest search. All traversals are allocation-free
@@ -459,6 +462,174 @@ public sealed partial class DynamicAabbTree<TUserData, TStrategy, TMetrics>
         finally
         {
             ExitOperation();
+        }
+    }
+
+    /// <summary>
+    /// Expands the top levels of the dual-tree traversal into up to <paramref name="targetCount"/>
+    /// independent <see cref="BvhPairSeed"/> subtrees for parallel read-only traversal.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public int ExpandPairSeeds<TPairVisitor, TContext>(
+        Span<BvhPairSeed> seeds, int targetCount, ref TPairVisitor visitor, ref TContext context)
+        where TPairVisitor : struct, IPairVisitor<TUserData, TContext>
+        where TContext : allows ref struct
+    {
+        EnterOperation();
+        try
+        {
+            if (_rootIndex.IsNull || GetNodeRef(_rootIndex).IsLeaf() || seeds.Length < 4)
+            {
+                return 0;
+            }
+
+            int limit = Math.Min(targetCount, seeds.Length - 3);
+            int head = 0;
+            int tail = 0;
+            seeds[tail++] = new BvhPairSeed(_rootIndex, _rootIndex);
+
+            while (head < tail && (tail - head) < limit && tail + 3 <= seeds.Length)
+            {
+                BvhPairSeed pair = seeds[head++];
+
+                if (pair.A == pair.B)
+                {
+                    ref Node self = ref GetNodeRef(pair.A);
+                    if (!self.IsLeaf())
+                    {
+                        seeds[tail++] = new BvhPairSeed(self.LeftChild, self.LeftChild);
+                        seeds[tail++] = new BvhPairSeed(self.RightChild, self.RightChild);
+                        seeds[tail++] = new BvhPairSeed(self.LeftChild, self.RightChild);
+                    }
+                    continue;
+                }
+
+                ref Node nodeA = ref GetNodeRef(pair.A);
+                ref Node nodeB = ref GetNodeRef(pair.B);
+
+                if (!nodeA.Box.Overlaps(in nodeB.Box))
+                {
+                    continue;
+                }
+
+                if (nodeA.IsLeaf() && nodeB.IsLeaf())
+                {
+                    TUserData dataA = _userData[(uint)nodeA.ItemId.ToIndex()]!;
+                    TUserData dataB = _userData[(uint)nodeB.ItemId.ToIndex()]!;
+                    if (!visitor.OnPair(nodeA.ItemId, dataA, nodeB.ItemId, dataB, ref context))
+                    {
+                        return 0;
+                    }
+                }
+                else if (nodeA.IsLeaf())
+                {
+                    seeds[tail++] = new BvhPairSeed(pair.A, nodeB.LeftChild);
+                    seeds[tail++] = new BvhPairSeed(pair.A, nodeB.RightChild);
+                }
+                else if (nodeB.IsLeaf())
+                {
+                    seeds[tail++] = new BvhPairSeed(nodeA.LeftChild, pair.B);
+                    seeds[tail++] = new BvhPairSeed(nodeA.RightChild, pair.B);
+                }
+                else
+                {
+                    if (nodeA.Box.SurfaceArea() > nodeB.Box.SurfaceArea())
+                    {
+                        seeds[tail++] = new BvhPairSeed(nodeA.LeftChild, pair.B);
+                        seeds[tail++] = new BvhPairSeed(nodeA.RightChild, pair.B);
+                    }
+                    else
+                    {
+                        seeds[tail++] = new BvhPairSeed(pair.A, nodeB.LeftChild);
+                        seeds[tail++] = new BvhPairSeed(pair.A, nodeB.RightChild);
+                    }
+                }
+            }
+
+            int remaining = tail - head;
+            if (head > 0 && remaining > 0)
+            {
+                seeds.Slice(head, remaining).CopyTo(seeds);
+            }
+
+            return remaining;
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    /// <summary>
+    /// Traverses a single <see cref="BvhPairSeed"/> read-only; safe to invoke concurrently across threads
+    /// while no tree mutations are in flight.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public void VisitPairSeed<TPairVisitor, TContext>(
+        BvhPairSeed seed, ref TPairVisitor visitor, ref TContext context)
+        where TPairVisitor : struct, IPairVisitor<TUserData, TContext>
+        where TContext : allows ref struct
+    {
+        Span<NodePair> stack = stackalloc NodePair[256];
+        int stackCount = 0;
+        stack[stackCount++] = new NodePair(seed.A, seed.B);
+
+        while (stackCount > 0)
+        {
+            NodePair pair = stack[--stackCount];
+
+            if (pair.A == pair.B)
+            {
+                ref Node self = ref GetNodeRef(pair.A);
+                if (!self.IsLeaf())
+                {
+                    stack[stackCount++] = new NodePair(self.LeftChild, self.LeftChild);
+                    stack[stackCount++] = new NodePair(self.RightChild, self.RightChild);
+                    stack[stackCount++] = new NodePair(self.LeftChild, self.RightChild);
+                }
+                continue;
+            }
+
+            ref Node nodeA = ref GetNodeRef(pair.A);
+            ref Node nodeB = ref GetNodeRef(pair.B);
+
+            if (!nodeA.Box.Overlaps(in nodeB.Box))
+            {
+                continue;
+            }
+
+            if (nodeA.IsLeaf() && nodeB.IsLeaf())
+            {
+                TUserData dataA = _userData[(uint)nodeA.ItemId.ToIndex()]!;
+                TUserData dataB = _userData[(uint)nodeB.ItemId.ToIndex()]!;
+                if (!visitor.OnPair(nodeA.ItemId, dataA, nodeB.ItemId, dataB, ref context))
+                {
+                    return;
+                }
+            }
+            else if (nodeA.IsLeaf())
+            {
+                stack[stackCount++] = new NodePair(pair.A, nodeB.LeftChild);
+                stack[stackCount++] = new NodePair(pair.A, nodeB.RightChild);
+            }
+            else if (nodeB.IsLeaf())
+            {
+                stack[stackCount++] = new NodePair(nodeA.LeftChild, pair.B);
+                stack[stackCount++] = new NodePair(nodeA.RightChild, pair.B);
+            }
+            else
+            {
+                if (nodeA.Box.SurfaceArea() > nodeB.Box.SurfaceArea())
+                {
+                    stack[stackCount++] = new NodePair(nodeA.LeftChild, pair.B);
+                    stack[stackCount++] = new NodePair(nodeA.RightChild, pair.B);
+                }
+                else
+                {
+                    stack[stackCount++] = new NodePair(pair.A, nodeB.LeftChild);
+                    stack[stackCount++] = new NodePair(pair.A, nodeB.RightChild);
+                }
+            }
         }
     }
 

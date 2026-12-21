@@ -21,75 +21,644 @@ public static class JointSolver
         ArgumentNullException.ThrowIfNull(bodies);
         ArgumentNullException.ThrowIfNull(joints);
 
-        for (int slot = 0; slot < joints.DistanceCapacity; slot++)
+        if (joints.Count == 0)
         {
-            if (!joints.IsDistanceLive(slot))
-            {
-                continue;
-            }
-
-            SolveDistanceVelocity(bodies, ref joints.Distance(slot));
+            return;
         }
 
-        for (int slot = 0; slot < joints.BallSocketCapacity; slot++)
+        if (joints.DistanceCount > 0)
         {
-            if (!joints.IsBallSocketLive(slot))
+            for (int slot = 0; slot < joints.DistanceCapacity; slot++)
             {
-                continue;
-            }
+                if (!joints.IsDistanceLive(slot))
+                {
+                    continue;
+                }
 
-            SolveBallSocketVelocity(bodies, ref joints.BallSocket(slot));
+                SolveDistanceVelocity(bodies, ref joints.Distance(slot));
+            }
         }
 
-        for (int slot = 0; slot < joints.WeldCapacity; slot++)
+        if (joints.BallSocketCount > 0)
         {
-            if (!joints.IsWeldLive(slot))
+            for (int slot = 0; slot < joints.BallSocketCapacity; slot++)
             {
-                continue;
-            }
+                if (!joints.IsBallSocketLive(slot))
+                {
+                    continue;
+                }
 
-            SolveWeldVelocity(bodies, ref joints.Weld(slot));
+                SolveBallSocketVelocity(bodies, ref joints.BallSocket(slot));
+            }
         }
 
-        for (int slot = 0; slot < joints.HingeCapacity; slot++)
+        if (joints.WeldCount > 0)
         {
-            if (!joints.IsHingeLive(slot))
+            for (int slot = 0; slot < joints.WeldCapacity; slot++)
             {
-                continue;
-            }
+                if (!joints.IsWeldLive(slot))
+                {
+                    continue;
+                }
 
-            SolveHingeVelocity(bodies, ref joints.Hinge(slot), h);
+                SolveWeldVelocity(bodies, ref joints.Weld(slot));
+            }
         }
 
-        for (int slot = 0; slot < joints.PrismaticCapacity; slot++)
+        if (joints.HingeCount > 0)
         {
-            if (!joints.IsPrismaticLive(slot))
+            for (int slot = 0; slot < joints.HingeCapacity; slot++)
             {
-                continue;
-            }
+                if (!joints.IsHingeLive(slot))
+                {
+                    continue;
+                }
 
-            SolvePrismaticVelocity(bodies, ref joints.Prismatic(slot), h);
+                SolveHingeVelocity(bodies, ref joints.Hinge(slot), h);
+            }
         }
 
-        for (int slot = 0; slot < joints.ConeTwistCapacity; slot++)
+        if (joints.PrismaticCount > 0)
         {
-            if (!joints.IsConeTwistLive(slot))
+            for (int slot = 0; slot < joints.PrismaticCapacity; slot++)
             {
-                continue;
-            }
+                if (!joints.IsPrismaticLive(slot))
+                {
+                    continue;
+                }
 
-            SolveConeTwistVelocity(bodies, ref joints.ConeTwist(slot), h);
+                SolvePrismaticVelocity(bodies, ref joints.Prismatic(slot), h);
+            }
         }
 
-        for (int slot = 0; slot < joints.ConfigurableCapacity; slot++)
+        if (joints.ConeTwistCount > 0)
         {
-            if (!joints.IsConfigurableLive(slot))
+            for (int slot = 0; slot < joints.ConeTwistCapacity; slot++)
             {
-                continue;
+                if (!joints.IsConeTwistLive(slot))
+                {
+                    continue;
+                }
+
+                SolveConeTwistVelocity(bodies, ref joints.ConeTwist(slot), h);
+            }
+        }
+
+        if (joints.ConfigurableCount > 0)
+        {
+            for (int slot = 0; slot < joints.ConfigurableCapacity; slot++)
+            {
+                if (!joints.IsConfigurableLive(slot))
+                {
+                    continue;
+                }
+
+                SolveConfigurableVelocity(bodies, ref joints.Configurable(slot), h);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Precomputes invariant joint velocity constraints (anchors, axes, effective masses,
+    /// and world inverse inertias) once per step, then runs <paramref name="iterations"/> sweeps.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void SolveVelocity(BodyStore bodies, JointStore joints, float h, int iterations)
+        => SolveVelocity(bodies, joints, h, iterations, jobs: null, jobState: null);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void SolveVelocity(
+        BodyStore bodies, JointStore joints, float h, int iterations,
+        PhysicsJobSystem? jobs, JointJobState? jobState)
+    {
+        ArgumentNullException.ThrowIfNull(bodies);
+        ArgumentNullException.ThrowIfNull(joints);
+
+        if (iterations <= 0 || joints.Count == 0)
+        {
+            return;
+        }
+
+        int distCap = joints.DistanceCount;
+        int ballCap = joints.BallSocketCount;
+        bool hasOther = (joints.WeldCount | joints.HingeCount | joints.PrismaticCount | joints.ConeTwistCount | joints.ConfigurableCount) != 0;
+
+        if (iterations == 1 || (distCap == 0 && ballCap == 0))
+        {
+            for (int iter = 0; iter < iterations; iter++)
+            {
+                SolveVelocityPass(bodies, joints, h);
+            }
+            return;
+        }
+
+        PreparedDistanceVelocity[]? distArray = distCap > 0
+            ? System.Buffers.ArrayPool<PreparedDistanceVelocity>.Shared.Rent(distCap)
+            : null;
+        PreparedBallSocketVelocity[]? ballArray = ballCap > 0
+            ? System.Buffers.ArrayPool<PreparedBallSocketVelocity>.Shared.Rent(ballCap)
+            : null;
+
+        try
+        {
+            int distCount = 0;
+            if (distArray is not null)
+            {
+                for (int slot = 0; slot < joints.DistanceCapacity; slot++)
+                {
+                    if (!joints.IsDistanceLive(slot))
+                    {
+                        continue;
+                    }
+
+                    ref DistanceJointData joint = ref joints.Distance(slot);
+                    ref BodyState stateA = ref bodies.Slot(joint.BodyA);
+                    ref BodyState stateB = ref bodies.Slot(joint.BodyB);
+                    InverseMasses(ref stateA, ref stateB, out bool awakeA, out bool awakeB,
+                        out float invMassA, out float invMassB, out Vec3 invIA, out Vec3 invIB);
+                    if (!awakeA && !awakeB)
+                    {
+                        continue;
+                    }
+
+                    AnchorFrame(ref stateA, joint.LocalAnchorA, out Vec3 pa, out _, out Vec3 rA);
+                    AnchorFrame(ref stateB, joint.LocalAnchorB, out Vec3 pb, out _, out Vec3 rB);
+
+                    Vec3 delta = pa - pb;
+                    float dist = delta.Length();
+                    if (dist < 1e-9f)
+                    {
+                        continue;
+                    }
+
+                    Vec3 axis = delta / dist;
+                    Vec3 rnA = Vec3.Cross(rA, axis);
+                    Vec3 rnB = Vec3.Cross(rB, axis);
+                    Vec3 angA = ContactSolver.ApplyInverseInertia(stateA.Rotation, invIA, rnA);
+                    Vec3 angB = ContactSolver.ApplyInverseInertia(stateB.Rotation, invIB, rnB);
+                    float k = invMassA + invMassB + Vec3.Dot(rnA, angA) + Vec3.Dot(rnB, angB);
+                    if (k <= 0.0f)
+                    {
+                        continue;
+                    }
+
+                    distArray[distCount++] = new PreparedDistanceVelocity
+                    {
+                        JointSlot = slot,
+                        SlotA = BodyStore.SlotOf(joint.BodyA),
+                        SlotB = BodyStore.SlotOf(joint.BodyB),
+                        AwakeA = awakeA,
+                        AwakeB = awakeB,
+                        InvMassA = invMassA,
+                        InvMassB = invMassB,
+                        InvK = 1.0f / k,
+                        Axis = axis,
+                        RA = rA,
+                        RB = rB,
+                        AngA = angA,
+                        AngB = angB,
+                    };
+                }
             }
 
-            SolveConfigurableVelocity(bodies, ref joints.Configurable(slot), h);
+            int ballCount = 0;
+            if (ballArray is not null)
+            {
+                for (int slot = 0; slot < joints.BallSocketCapacity; slot++)
+                {
+                    if (!joints.IsBallSocketLive(slot))
+                    {
+                        continue;
+                    }
+
+                    ref BallSocketJointData joint = ref joints.BallSocket(slot);
+                    ref BodyState stateA = ref bodies.Slot(joint.BodyA);
+                    ref BodyState stateB = ref bodies.Slot(joint.BodyB);
+                    InverseMasses(ref stateA, ref stateB, out bool awakeA, out bool awakeB,
+                        out float invMassA, out float invMassB, out Vec3 invIA, out Vec3 invIB);
+                    if (!awakeA && !awakeB)
+                    {
+                        continue;
+                    }
+
+                    AnchorFrame(ref stateA, joint.LocalAnchorA, out _, out _, out Vec3 rA);
+                    AnchorFrame(ref stateB, joint.LocalAnchorB, out _, out _, out Vec3 rB);
+
+                    BuildPointMatrix(invMassA, invMassB, invIA, invIB,
+                        stateA.Rotation, stateB.Rotation, rA, rB,
+                        out Vec3 col0, out Vec3 col1, out Vec3 col2);
+
+                    Vec3 cross12 = Vec3.Cross(col1, col2);
+                    float det = Vec3.Dot(col0, cross12);
+                    if (MathF.Abs(det) < 1e-18f)
+                    {
+                        continue;
+                    }
+
+                    float invDet = 1.0f / det;
+                    BuildWorldInverseInertia(stateA.Rotation, invIA, out Vec3 wIA0, out Vec3 wIA1, out Vec3 wIA2);
+                    BuildWorldInverseInertia(stateB.Rotation, invIB, out Vec3 wIB0, out Vec3 wIB1, out Vec3 wIB2);
+
+                    ballArray[ballCount++] = new PreparedBallSocketVelocity
+                    {
+                        JointSlot = slot,
+                        SlotA = BodyStore.SlotOf(joint.BodyA),
+                        SlotB = BodyStore.SlotOf(joint.BodyB),
+                        AwakeA = awakeA,
+                        AwakeB = awakeB,
+                        InvMassA = invMassA,
+                        InvMassB = invMassB,
+                        RA = rA,
+                        RB = rB,
+                        InvCol0 = cross12 * invDet,
+                        InvCol1 = Vec3.Cross(col2, col0) * invDet,
+                        InvCol2 = Vec3.Cross(col0, col1) * invDet,
+                        WorldInvIA0 = wIA0,
+                        WorldInvIA1 = wIA1,
+                        WorldInvIA2 = wIA2,
+                        WorldInvIB0 = wIB0,
+                        WorldInvIB1 = wIB1,
+                        WorldInvIB2 = wIB2,
+                    };
+                }
+            }
+
+            int totalPrecomputed = distCount + ballCount;
+            if (jobs is not null && jobState is not null && totalPrecomputed >= 128 && !hasOther)
+            {
+                int slotCap = bodies.SlotCapacity;
+                int[] parent = System.Buffers.ArrayPool<int>.Shared.Rent(slotCap);
+                int[] rootToIsland = System.Buffers.ArrayPool<int>.Shared.Rent(slotCap);
+                int[] itemIsland = System.Buffers.ArrayPool<int>.Shared.Rent(totalPrecomputed);
+                int[] islandOffsets = System.Buffers.ArrayPool<int>.Shared.Rent(totalPrecomputed + 1);
+                int[] ordered = System.Buffers.ArrayPool<int>.Shared.Rent(totalPrecomputed);
+                try
+                {
+                    ContactSolver.InitUnionFind(parent, rootToIsland, slotCap);
+                    if (distArray is not null)
+                    {
+                        for (int i = 0; i < distCount; i++)
+                        {
+                            ref readonly PreparedDistanceVelocity p = ref distArray[i];
+                            if (p.InvMassA > 0.0f && p.InvMassB > 0.0f)
+                            {
+                                ContactSolver.Union(parent, p.SlotA, p.SlotB);
+                            }
+                        }
+                    }
+
+                    if (ballArray is not null)
+                    {
+                        for (int i = 0; i < ballCount; i++)
+                        {
+                            ref readonly PreparedBallSocketVelocity p = ref ballArray[i];
+                            if (p.InvMassA > 0.0f && p.InvMassB > 0.0f)
+                            {
+                                ContactSolver.Union(parent, p.SlotA, p.SlotB);
+                            }
+                        }
+                    }
+
+                    int islandCount = 0;
+                    if (distArray is not null)
+                    {
+                        for (int i = 0; i < distCount; i++)
+                        {
+                            ref readonly PreparedDistanceVelocity p = ref distArray[i];
+                            int rep = p.InvMassA > 0.0f ? p.SlotA : p.SlotB;
+                            int root = ContactSolver.FindRoot(parent, rep);
+                            int isl = rootToIsland[root];
+                            if (isl < 0)
+                            {
+                                isl = islandCount++;
+                                rootToIsland[root] = isl;
+                                islandOffsets[isl] = 0;
+                            }
+
+                            itemIsland[i] = isl;
+                            islandOffsets[isl]++;
+                        }
+                    }
+
+                    if (ballArray is not null)
+                    {
+                        for (int i = 0; i < ballCount; i++)
+                        {
+                            ref readonly PreparedBallSocketVelocity p = ref ballArray[i];
+                            int rep = p.InvMassA > 0.0f ? p.SlotA : p.SlotB;
+                            int root = ContactSolver.FindRoot(parent, rep);
+                            int isl = rootToIsland[root];
+                            if (isl < 0)
+                            {
+                                isl = islandCount++;
+                                rootToIsland[root] = isl;
+                                islandOffsets[isl] = 0;
+                            }
+
+                            itemIsland[distCount + i] = isl;
+                            islandOffsets[isl]++;
+                        }
+                    }
+
+                    if (islandCount >= 2)
+                    {
+                        int running = 0;
+                        for (int isl = 0; isl < islandCount; isl++)
+                        {
+                            int len = islandOffsets[isl];
+                            islandOffsets[isl] = running;
+                            running += len;
+                        }
+                        islandOffsets[islandCount] = running;
+
+                        int[] cursor = System.Buffers.ArrayPool<int>.Shared.Rent(islandCount);
+                        try
+                        {
+                            Array.Copy(islandOffsets, cursor, islandCount);
+                            for (int i = 0; i < totalPrecomputed; i++)
+                            {
+                                int isl = itemIsland[i];
+                                ordered[cursor[isl]++] = i;
+                            }
+                        }
+                        finally
+                        {
+                            System.Buffers.ArrayPool<int>.Shared.Return(cursor);
+                        }
+
+                        RunJointIslandsParallel(jobs, jobState, bodies, joints, distArray, ballArray, distCount, islandOffsets, ordered, islandCount, iterations);
+
+                        return;
+                    }
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<int>.Shared.Return(parent);
+                    System.Buffers.ArrayPool<int>.Shared.Return(rootToIsland);
+                    System.Buffers.ArrayPool<int>.Shared.Return(itemIsland);
+                    System.Buffers.ArrayPool<int>.Shared.Return(islandOffsets);
+                    System.Buffers.ArrayPool<int>.Shared.Return(ordered);
+                }
+            }
+
+            for (int iter = 0; iter < iterations; iter++)
+            {
+                if (distArray is not null)
+                {
+                    for (int i = 0; i < distCount; i++)
+                    {
+                        ref readonly PreparedDistanceVelocity p = ref distArray[i];
+                        ref BodyState stateA = ref bodies.SlotByIndex(p.SlotA);
+                        ref BodyState stateB = ref bodies.SlotByIndex(p.SlotB);
+
+                        Vec3 vA = stateA.LinearVelocity + Vec3.Cross(stateA.AngularVelocity, p.RA);
+                        Vec3 vB = stateB.LinearVelocity + Vec3.Cross(stateB.AngularVelocity, p.RB);
+                        float lambda = -Vec3.Dot(p.Axis, vA - vB) * p.InvK;
+                        joints.Distance(p.JointSlot).Impulse += lambda;
+
+                        if (p.AwakeA)
+                        {
+                            stateA.LinearVelocity += p.Axis * (lambda * p.InvMassA);
+                            stateA.AngularVelocity += p.AngA * lambda;
+                        }
+
+                        if (p.AwakeB)
+                        {
+                            stateB.LinearVelocity -= p.Axis * (lambda * p.InvMassB);
+                            stateB.AngularVelocity -= p.AngB * lambda;
+                        }
+                    }
+                }
+
+                if (ballArray is not null)
+                {
+                    for (int i = 0; i < ballCount; i++)
+                    {
+                        ref readonly PreparedBallSocketVelocity p = ref ballArray[i];
+                        ref BodyState stateA = ref bodies.SlotByIndex(p.SlotA);
+                        ref BodyState stateB = ref bodies.SlotByIndex(p.SlotB);
+
+                        Vec3 vA = stateA.LinearVelocity + Vec3.Cross(stateA.AngularVelocity, p.RA);
+                        Vec3 vB = stateB.LinearVelocity + Vec3.Cross(stateB.AngularVelocity, p.RB);
+                        Vec3 rhs = vB - vA;
+                        Vec3 lambda = (p.InvCol0 * rhs.X) + (p.InvCol1 * rhs.Y) + (p.InvCol2 * rhs.Z);
+                        joints.BallSocket(p.JointSlot).Impulse += lambda;
+
+                        if (p.AwakeA)
+                        {
+                            stateA.LinearVelocity += lambda * p.InvMassA;
+                            Vec3 tauA = Vec3.Cross(p.RA, lambda);
+                            stateA.AngularVelocity += (p.WorldInvIA0 * tauA.X) + (p.WorldInvIA1 * tauA.Y) + (p.WorldInvIA2 * tauA.Z);
+                        }
+
+                        if (p.AwakeB)
+                        {
+                            stateB.LinearVelocity -= lambda * p.InvMassB;
+                            Vec3 tauB = Vec3.Cross(p.RB, lambda);
+                            stateB.AngularVelocity -= (p.WorldInvIB0 * tauB.X) + (p.WorldInvIB1 * tauB.Y) + (p.WorldInvIB2 * tauB.Z);
+                        }
+                    }
+                }
+
+                if (hasOther)
+                {
+                    if (joints.WeldCount > 0)
+                    {
+                        for (int slot = 0; slot < joints.WeldCapacity; slot++)
+                        {
+                            if (joints.IsWeldLive(slot))
+                            {
+                                SolveWeldVelocity(bodies, ref joints.Weld(slot));
+                            }
+                        }
+                    }
+
+                    if (joints.HingeCount > 0)
+                    {
+                        for (int slot = 0; slot < joints.HingeCapacity; slot++)
+                        {
+                            if (joints.IsHingeLive(slot))
+                            {
+                                SolveHingeVelocity(bodies, ref joints.Hinge(slot), h);
+                            }
+                        }
+                    }
+
+                    if (joints.PrismaticCount > 0)
+                    {
+                        for (int slot = 0; slot < joints.PrismaticCapacity; slot++)
+                        {
+                            if (joints.IsPrismaticLive(slot))
+                            {
+                                SolvePrismaticVelocity(bodies, ref joints.Prismatic(slot), h);
+                            }
+                        }
+                    }
+
+                    if (joints.ConeTwistCount > 0)
+                    {
+                        for (int slot = 0; slot < joints.ConeTwistCapacity; slot++)
+                        {
+                            if (joints.IsConeTwistLive(slot))
+                            {
+                                SolveConeTwistVelocity(bodies, ref joints.ConeTwist(slot), h);
+                            }
+                        }
+                    }
+
+                    if (joints.ConfigurableCount > 0)
+                    {
+                        for (int slot = 0; slot < joints.ConfigurableCapacity; slot++)
+                        {
+                            if (joints.IsConfigurableLive(slot))
+                            {
+                                SolveConfigurableVelocity(bodies, ref joints.Configurable(slot), h);
+                            }
+                        }
+                    }
+                }
+            }
         }
+        finally
+        {
+            if (distArray is not null)
+            {
+                System.Buffers.ArrayPool<PreparedDistanceVelocity>.Shared.Return(distArray);
+            }
+
+            if (ballArray is not null)
+            {
+                System.Buffers.ArrayPool<PreparedBallSocketVelocity>.Shared.Return(ballArray);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunJointIslandsParallel(
+        PhysicsJobSystem jobs, JointJobState jobState,
+        BodyStore bodies, JointStore joints,
+        PreparedDistanceVelocity[]? distArray, PreparedBallSocketVelocity[]? ballArray, int distCount,
+        int[] islandOffsets, int[] ordered, int islandCount, int iterations)
+    {
+        int workers = Math.Min(jobs.WorkerCount, islandCount);
+        int nextIsland = -1;
+        System.Threading.Tasks.Parallel.For(0, workers, _ =>
+        {
+            while (true)
+            {
+                int isl = System.Threading.Interlocked.Increment(ref nextIsland);
+                if (isl >= islandCount)
+                {
+                    break;
+                }
+
+                int start = islandOffsets[isl];
+                int end = islandOffsets[isl + 1];
+                for (int iter = 0; iter < iterations; iter++)
+                {
+                    for (int k = start; k < end; k++)
+                    {
+                        int idx = ordered[k];
+                        if (idx < distCount)
+                        {
+                            ref readonly PreparedDistanceVelocity p = ref distArray![idx];
+                            ref BodyState stateA = ref bodies.SlotByIndex(p.SlotA);
+                            ref BodyState stateB = ref bodies.SlotByIndex(p.SlotB);
+
+                            Vec3 vA = stateA.LinearVelocity + Vec3.Cross(stateA.AngularVelocity, p.RA);
+                            Vec3 vB = stateB.LinearVelocity + Vec3.Cross(stateB.AngularVelocity, p.RB);
+                            float lambda = -Vec3.Dot(p.Axis, vA - vB) * p.InvK;
+                            joints.Distance(p.JointSlot).Impulse += lambda;
+
+                            if (p.AwakeA)
+                            {
+                                stateA.LinearVelocity += p.Axis * (lambda * p.InvMassA);
+                                stateA.AngularVelocity += p.AngA * lambda;
+                            }
+
+                            if (p.AwakeB)
+                            {
+                                stateB.LinearVelocity -= p.Axis * (lambda * p.InvMassB);
+                                stateB.AngularVelocity -= p.AngB * lambda;
+                            }
+                        }
+                        else
+                        {
+                            ref readonly PreparedBallSocketVelocity p = ref ballArray![idx - distCount];
+                            ref BodyState stateA = ref bodies.SlotByIndex(p.SlotA);
+                            ref BodyState stateB = ref bodies.SlotByIndex(p.SlotB);
+
+                            Vec3 vA = stateA.LinearVelocity + Vec3.Cross(stateA.AngularVelocity, p.RA);
+                            Vec3 vB = stateB.LinearVelocity + Vec3.Cross(stateB.AngularVelocity, p.RB);
+                            Vec3 rhs = vB - vA;
+                            Vec3 lambda = (p.InvCol0 * rhs.X) + (p.InvCol1 * rhs.Y) + (p.InvCol2 * rhs.Z);
+                            joints.BallSocket(p.JointSlot).Impulse += lambda;
+
+                            if (p.AwakeA)
+                            {
+                                stateA.LinearVelocity += lambda * p.InvMassA;
+                                Vec3 tauA = Vec3.Cross(p.RA, lambda);
+                                stateA.AngularVelocity += (p.WorldInvIA0 * tauA.X) + (p.WorldInvIA1 * tauA.Y) + (p.WorldInvIA2 * tauA.Z);
+                            }
+
+                            if (p.AwakeB)
+                            {
+                                stateB.LinearVelocity -= lambda * p.InvMassB;
+                                Vec3 tauB = Vec3.Cross(p.RB, lambda);
+                                stateB.AngularVelocity -= (p.WorldInvIB0 * tauB.X) + (p.WorldInvIB1 * tauB.Y) + (p.WorldInvIB2 * tauB.Z);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void BuildWorldInverseInertia(Quat rot, Vec3 invI, out Vec3 col0, out Vec3 col1, out Vec3 col2)
+    {
+        col0 = ContactSolver.ApplyInverseInertia(rot, invI, new Vec3(1, 0, 0));
+        col1 = ContactSolver.ApplyInverseInertia(rot, invI, new Vec3(0, 1, 0));
+        col2 = ContactSolver.ApplyInverseInertia(rot, invI, new Vec3(0, 0, 1));
+    }
+
+    private struct PreparedDistanceVelocity
+    {
+        public int JointSlot;
+        public int SlotA;
+        public int SlotB;
+        public bool AwakeA;
+        public bool AwakeB;
+        public float InvMassA;
+        public float InvMassB;
+        public float InvK;
+        public Vec3 Axis;
+        public Vec3 RA;
+        public Vec3 RB;
+        public Vec3 AngA;
+        public Vec3 AngB;
+    }
+
+    private struct PreparedBallSocketVelocity
+    {
+        public int JointSlot;
+        public int SlotA;
+        public int SlotB;
+        public bool AwakeA;
+        public bool AwakeB;
+        public float InvMassA;
+        public float InvMassB;
+        public Vec3 RA;
+        public Vec3 RB;
+        public Vec3 InvCol0;
+        public Vec3 InvCol1;
+        public Vec3 InvCol2;
+        public Vec3 WorldInvIA0;
+        public Vec3 WorldInvIA1;
+        public Vec3 WorldInvIA2;
+        public Vec3 WorldInvIB0;
+        public Vec3 WorldInvIB1;
+        public Vec3 WorldInvIB2;
     }
 
     /// <summary>Applies spring-damper forces once per step; forces do not iterate.</summary>
@@ -98,6 +667,11 @@ public static class JointSolver
     {
         ArgumentNullException.ThrowIfNull(bodies);
         ArgumentNullException.ThrowIfNull(joints);
+
+        if (joints.SpringCount == 0)
+        {
+            return;
+        }
 
         for (int slot = 0; slot < joints.SpringCapacity; slot++)
         {
@@ -142,74 +716,100 @@ public static class JointSolver
         ArgumentNullException.ThrowIfNull(bodies);
         ArgumentNullException.ThrowIfNull(joints);
 
-        for (int slot = 0; slot < joints.DistanceCapacity; slot++)
+        if (joints.Count == 0)
         {
-            if (!joints.IsDistanceLive(slot))
-            {
-                continue;
-            }
-
-            SolveDistancePosition(bodies, ref joints.Distance(slot));
+            return;
         }
 
-        for (int slot = 0; slot < joints.BallSocketCapacity; slot++)
+        if (joints.DistanceCount > 0)
         {
-            if (!joints.IsBallSocketLive(slot))
+            for (int slot = 0; slot < joints.DistanceCapacity; slot++)
             {
-                continue;
-            }
+                if (!joints.IsDistanceLive(slot))
+                {
+                    continue;
+                }
 
-            SolveBallSocketPosition(bodies, ref joints.BallSocket(slot));
+                SolveDistancePosition(bodies, ref joints.Distance(slot));
+            }
         }
 
-        for (int slot = 0; slot < joints.WeldCapacity; slot++)
+        if (joints.BallSocketCount > 0)
         {
-            if (!joints.IsWeldLive(slot))
+            for (int slot = 0; slot < joints.BallSocketCapacity; slot++)
             {
-                continue;
-            }
+                if (!joints.IsBallSocketLive(slot))
+                {
+                    continue;
+                }
 
-            SolveWeldPosition(bodies, ref joints.Weld(slot));
+                SolveBallSocketPosition(bodies, ref joints.BallSocket(slot));
+            }
         }
 
-        for (int slot = 0; slot < joints.HingeCapacity; slot++)
+        if (joints.WeldCount > 0)
         {
-            if (!joints.IsHingeLive(slot))
+            for (int slot = 0; slot < joints.WeldCapacity; slot++)
             {
-                continue;
-            }
+                if (!joints.IsWeldLive(slot))
+                {
+                    continue;
+                }
 
-            SolveHingePosition(bodies, ref joints.Hinge(slot));
+                SolveWeldPosition(bodies, ref joints.Weld(slot));
+            }
         }
 
-        for (int slot = 0; slot < joints.PrismaticCapacity; slot++)
+        if (joints.HingeCount > 0)
         {
-            if (!joints.IsPrismaticLive(slot))
+            for (int slot = 0; slot < joints.HingeCapacity; slot++)
             {
-                continue;
-            }
+                if (!joints.IsHingeLive(slot))
+                {
+                    continue;
+                }
 
-            SolvePrismaticPosition(bodies, ref joints.Prismatic(slot));
+                SolveHingePosition(bodies, ref joints.Hinge(slot));
+            }
         }
 
-        for (int slot = 0; slot < joints.ConeTwistCapacity; slot++)
+        if (joints.PrismaticCount > 0)
         {
-            if (!joints.IsConeTwistLive(slot))
+            for (int slot = 0; slot < joints.PrismaticCapacity; slot++)
             {
-                continue;
-            }
+                if (!joints.IsPrismaticLive(slot))
+                {
+                    continue;
+                }
 
-            SolveConeTwistPosition(bodies, ref joints.ConeTwist(slot));
+                SolvePrismaticPosition(bodies, ref joints.Prismatic(slot));
+            }
         }
 
-        for (int slot = 0; slot < joints.ConfigurableCapacity; slot++)
+        if (joints.ConeTwistCount > 0)
         {
-            if (!joints.IsConfigurableLive(slot))
+            for (int slot = 0; slot < joints.ConeTwistCapacity; slot++)
             {
-                continue;
-            }
+                if (!joints.IsConeTwistLive(slot))
+                {
+                    continue;
+                }
 
-            SolveConfigurablePosition(bodies, ref joints.Configurable(slot));
+                SolveConeTwistPosition(bodies, ref joints.ConeTwist(slot));
+            }
+        }
+
+        if (joints.ConfigurableCount > 0)
+        {
+            for (int slot = 0; slot < joints.ConfigurableCapacity; slot++)
+            {
+                if (!joints.IsConfigurableLive(slot))
+                {
+                    continue;
+                }
+
+                SolveConfigurablePosition(bodies, ref joints.Configurable(slot));
+            }
         }
     }
 
@@ -276,17 +876,20 @@ public static class JointSolver
 
     private static void SolveDistancePosition(BodyStore bodies, ref DistanceJointData joint)
     {
-        ref BodyState stateA = ref bodies.Slot(joint.BodyA);
-        ref BodyState stateB = ref bodies.Slot(joint.BodyB);
-        InverseMasses(ref stateA, ref stateB, out bool awakeA, out bool awakeB,
-            out float invMassA, out float invMassB, out _, out _);
-        if ((!awakeA && !awakeB) || (invMassA + invMassB) <= 0.0f)
+        ref BodyState stateA = ref bodies.SlotByIndex(BodyStore.SlotOf(joint.BodyA));
+        ref BodyState stateB = ref bodies.SlotByIndex(BodyStore.SlotOf(joint.BodyB));
+        bool awakeA = (stateA.Flags & BodyFlags.Awake) != 0;
+        bool awakeB = (stateB.Flags & BodyFlags.Awake) != 0;
+        float invMassA = awakeA ? stateA.InverseMass : 0.0f;
+        float invMassB = awakeB ? stateB.InverseMass : 0.0f;
+        float invMassSum = invMassA + invMassB;
+        if ((!awakeA && !awakeB) || invMassSum <= 0.0f)
         {
             return;
         }
 
-        AnchorFrame(ref stateA, joint.LocalAnchorA, out Vec3 pa, out _, out _);
-        AnchorFrame(ref stateB, joint.LocalAnchorB, out Vec3 pb, out _, out _);
+        Vec3 pa = stateA.Position + (stateA.Rotation * joint.LocalAnchorA);
+        Vec3 pb = stateB.Position + (stateB.Rotation * joint.LocalAnchorB);
 
         Vec3 delta = pa - pb;
         float dist = delta.Length();
@@ -295,7 +898,7 @@ public static class JointSolver
             return;
         }
 
-        float correction = PositionBeta * (dist - joint.Length) / ((invMassA + invMassB) * dist);
+        float correction = PositionBeta * (dist - joint.Length) / (invMassSum * dist);
         if (awakeA)
         {
             stateA.Position -= delta * (correction * invMassA);
@@ -332,19 +935,22 @@ public static class JointSolver
 
     private static void SolveBallSocketPosition(BodyStore bodies, ref BallSocketJointData joint)
     {
-        ref BodyState stateA = ref bodies.Slot(joint.BodyA);
-        ref BodyState stateB = ref bodies.Slot(joint.BodyB);
-        InverseMasses(ref stateA, ref stateB, out bool awakeA, out bool awakeB,
-            out float invMassA, out float invMassB, out _, out _);
-        if ((!awakeA && !awakeB) || (invMassA + invMassB) <= 0.0f)
+        ref BodyState stateA = ref bodies.SlotByIndex(BodyStore.SlotOf(joint.BodyA));
+        ref BodyState stateB = ref bodies.SlotByIndex(BodyStore.SlotOf(joint.BodyB));
+        bool awakeA = (stateA.Flags & BodyFlags.Awake) != 0;
+        bool awakeB = (stateB.Flags & BodyFlags.Awake) != 0;
+        float invMassA = awakeA ? stateA.InverseMass : 0.0f;
+        float invMassB = awakeB ? stateB.InverseMass : 0.0f;
+        float invMassSum = invMassA + invMassB;
+        if ((!awakeA && !awakeB) || invMassSum <= 0.0f)
         {
             return;
         }
 
-        AnchorFrame(ref stateA, joint.LocalAnchorA, out Vec3 pa, out _, out _);
-        AnchorFrame(ref stateB, joint.LocalAnchorB, out Vec3 pb, out _, out _);
+        Vec3 pa = stateA.Position + (stateA.Rotation * joint.LocalAnchorA);
+        Vec3 pb = stateB.Position + (stateB.Rotation * joint.LocalAnchorB);
 
-        Vec3 error = (pa - pb) * (PositionBeta / (invMassA + invMassB));
+        Vec3 error = (pa - pb) * (PositionBeta / invMassSum);
         if (awakeA)
         {
             stateA.Position -= error * invMassA;

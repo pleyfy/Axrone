@@ -36,6 +36,12 @@ public interface IMatrixStorage2x2<TSelf>
     bool TryCopyTo(Span<float> destination);
 }
 
+/// <remarks>
+/// Fields are intentionally public and mutable (interop ergonomics, matching
+/// <c>System.Numerics.Matrix4x4</c>). Do not mutate an instance while it is
+/// used as a hash-based collection key: <see cref="GetHashCode"/> reflects
+/// the current field values.
+/// </remarks>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct Mat2 :
     IEquatable<Mat2>,
@@ -269,12 +275,17 @@ public struct Mat2 :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public readonly float Determinant() => (M11 * M22) - (M12 * M21);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public readonly bool Invert(out Mat2 result)
     {
         float det = (M11 * M22) - (M12 * M21);
 
-        if (MathF.Abs(det) <= 1e-30f)
+        // Scale-invariant singularity guard (Hadamard bound in double):
+        // |det| must exceed ~1e-6 of the product of the row lengths.
+        double detD = det;
+        double row0Sq = ((double)M11 * M11) + ((double)M12 * M12);
+        double row1Sq = ((double)M21 * M21) + ((double)M22 * M22);
+        if (!float.IsFinite(det) || (detD * detD) <= (1e-12 * row0Sq * row1Sq))
         {
             result = default;
             return false;
@@ -328,7 +339,7 @@ public struct Mat2 :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static Mat2 operator +(Mat2 left, Mat2 right)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             Unsafe.SkipInit(out Mat2 result);
             ref float l = ref Unsafe.AsRef(in left.M11);
@@ -347,7 +358,7 @@ public struct Mat2 :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static Mat2 operator -(Mat2 left, Mat2 right)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             Unsafe.SkipInit(out Mat2 result);
             ref float l = ref Unsafe.AsRef(in left.M11);
@@ -393,7 +404,7 @@ public struct Mat2 :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static Mat2 operator *(Mat2 left, float scalar)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             Unsafe.SkipInit(out Mat2 result);
             ref float l = ref Unsafe.AsRef(in left.M11);
@@ -442,7 +453,7 @@ public struct Mat2 :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static Mat2 Lerp(Mat2 a, Mat2 b, float amount)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             Unsafe.SkipInit(out Mat2 result);
             ref float aRef = ref Unsafe.AsRef(in a.M11);
@@ -487,7 +498,7 @@ public struct Mat2 :
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static bool operator ==(Mat2 left, Mat2 right)
     {
-        if (Vector128.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated)
         {
             ref float l = ref Unsafe.AsRef(in left.M11);
             ref float r = ref Unsafe.AsRef(in right.M11);

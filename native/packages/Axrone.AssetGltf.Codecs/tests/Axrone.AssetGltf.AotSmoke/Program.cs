@@ -39,7 +39,7 @@ if (!dracoAvailable)
 {
     if (Environment.GetEnvironmentVariable("AXRONE_REQUIRE_NATIVE_DRACO") == "1")
     {
-        Console.Error.WriteLine("axrone_draco native library was not found next to the published app.");
+        Console.Error.WriteLine("draco_aot native library was not found next to the published app.");
         return 1;
     }
 

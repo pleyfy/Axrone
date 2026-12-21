@@ -1,6 +1,7 @@
 namespace Axrone.Geometry;
 
 using System.Runtime.Intrinsics;
+using Axrone.Simd;
 
 /// <summary>
 /// Culler-friendly bounding volume: a kind tag plus classification against a
@@ -151,7 +152,7 @@ public struct CameraFrustum : IEquatable<CameraFrustum>
         Near = NormalizePlane(m.M13, m.M23, m.M33, m.M43);
         Far = NormalizePlane(m.M14 - m.M13, m.M24 - m.M23, m.M34 - m.M33, m.M44 - m.M43);
 
-        if (Vector256.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated)
         {
             Span<float> xs = stackalloc float[8];
             Span<float> ys = stackalloc float[8];
@@ -203,7 +204,7 @@ public struct CameraFrustum : IEquatable<CameraFrustum>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public readonly bool ContainsPoint(Vec3 point)
     {
-        if (Vector256.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated)
         {
             Vector256<float> d = (Vector256.Create(point.X) * _simdPlanesX) +
                                  (Vector256.Create(point.Y) * _simdPlanesY) +
@@ -230,7 +231,7 @@ public struct CameraFrustum : IEquatable<CameraFrustum>
         Vec3 center = sphere.Center;
         float radius = sphere.Radius;
 
-        if (Vector256.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated)
         {
             Vector256<float> d = (Vector256.Create(center.X) * _simdPlanesX) +
                                  (Vector256.Create(center.Y) * _simdPlanesY) +
@@ -274,7 +275,7 @@ public struct CameraFrustum : IEquatable<CameraFrustum>
         Vec3 center = sphere.Center;
         float radius = sphere.Radius;
 
-        if (Vector256.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated)
         {
             Vector256<float> d = (Vector256.Create(center.X) * _simdPlanesX) +
                                  (Vector256.Create(center.Y) * _simdPlanesY) +
@@ -304,7 +305,7 @@ public struct CameraFrustum : IEquatable<CameraFrustum>
         Vec3 center = box.Center;
         Vec3 extents = box.Extents;
 
-        if (Vector256.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated)
         {
             Vector256<float> r = (Vector256.Create(extents.X) * _simdAbsPlanesX) +
                                  (Vector256.Create(extents.Y) * _simdAbsPlanesY) +
@@ -356,7 +357,7 @@ public struct CameraFrustum : IEquatable<CameraFrustum>
         Vec3 center = box.Center;
         Vec3 extents = box.Extents;
 
-        if (Vector256.IsHardwareAccelerated)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated)
         {
             Vector256<float> r = (Vector256.Create(extents.X) * _simdAbsPlanesX) +
                                  (Vector256.Create(extents.Y) * _simdAbsPlanesY) +

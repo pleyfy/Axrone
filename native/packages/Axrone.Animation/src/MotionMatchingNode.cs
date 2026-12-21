@@ -33,6 +33,7 @@ public sealed class MotionMatchingMotionNode : MotionNode
     private float _selectedDuration;
     private float _lastNormalizedTime;
     private bool _hasSelection;
+    private readonly MotionMatchingIndex _index;
 
     /// <summary>Creates a motion-matching leaf over a precomputed database.</summary>
     public MotionMatchingMotionNode(
@@ -42,7 +43,7 @@ public sealed class MotionMatchingMotionNode : MotionNode
         string facingXParameter,
         string facingZParameter,
         float reselectIntervalSeconds = 0.2f,
-        float continuityBias = 1.0f)
+        float continuityBias = 1.0f) : base(MotionKind.MotionMatching)
     {
         ArgumentNullException.ThrowIfNull(database);
         if (database.Clips.IsEmpty)
@@ -71,6 +72,7 @@ public sealed class MotionMatchingMotionNode : MotionNode
         }
 
         _database = database;
+        _index = new MotionMatchingIndex(database.Candidates);
         _trajectoryX = trajectoryXParameter;
         _trajectoryZ = trajectoryZParameter;
         _facingX = facingXParameter;
@@ -87,11 +89,11 @@ public sealed class MotionMatchingMotionNode : MotionNode
         _selectedDuration = _clips[0].GetDuration();
     }
 
-    /// <inheritdoc/>
-    public override MotionKind Kind => MotionKind.MotionMatching;
-
     /// <summary>Clip selected by the last search.</summary>
     public int SelectedClipIndex => _selectedClip;
+
+    /// <summary>The selected clip changes during evaluation, so durations are never cached above this node.</summary>
+    public override bool IsDurationStable => false;
 
     /// <summary>Database time of the selected sample.</summary>
     public float SelectedTime => _selectedStartTime;
@@ -99,6 +101,7 @@ public sealed class MotionMatchingMotionNode : MotionNode
     /// <inheritdoc/>
     public override void Bind(in MotionBindingContext context)
     {
+        using EvaluationGuard guard = EnterEvaluation();
         if (context.Parameters is not null)
         {
             _trajectoryXHandle = context.Parameters.ResolveHandle(_trajectoryX);
@@ -115,18 +118,24 @@ public sealed class MotionMatchingMotionNode : MotionNode
     }
 
     /// <inheritdoc/>
-    public override float GetDuration() => _selectedDuration;
+    public override float GetDuration()
+    {
+        using EvaluationGuard guard = EnterEvaluation();
+        return _selectedDuration;
+    }
 
     /// <summary>Duration of the clip selected for the current parameters.</summary>
     public float GetDuration(ParameterStore parameters)
     {
         ArgumentNullException.ThrowIfNull(parameters);
+        using EvaluationGuard guard = EnterEvaluation();
         return _hasSelection ? _selectedDuration : _clips[0].GetDuration();
     }
 
     /// <inheritdoc/>
     public override void Evaluate(float normalizedTime, AnimationFrame outFrame, FrameArena arena, Rig rig, ParameterStore parameters, int depth)
     {
+        using EvaluationGuard guard = EnterEvaluation();
         ArgumentNullException.ThrowIfNull(outFrame);
         ArgumentNullException.ThrowIfNull(arena);
         ArgumentNullException.ThrowIfNull(rig);
@@ -143,11 +152,19 @@ public sealed class MotionMatchingMotionNode : MotionNode
     /// <inheritdoc/>
     public override void ComputeRootDelta(float prevNormTime, float curNormTime, Rig rig, out Vec3 deltaPos, out Quat deltaRot)
     {
+        using EvaluationGuard guard = EnterEvaluation();
         _clips[_selectedClip].ComputeRootDelta(MapTime(prevNormTime), MapTime(curNormTime), rig, out deltaPos, out deltaRot);
     }
 
     /// <inheritdoc/>
     public override void CollectEvents<TSink>(float prevNormTime, float curNormTime, float layerWeight, ref TSink sink)
+    {
+        using EvaluationGuard guard = EnterEvaluation();
+        CollectEventsCore(prevNormTime, curNormTime, layerWeight, ref sink);
+    }
+
+    private void CollectEventsCore<TSink>(float prevNormTime, float curNormTime, float layerWeight, ref TSink sink)
+        where TSink : struct, IClipEventSink
     {
         if (layerWeight <= 0.0f)
         {
@@ -161,8 +178,9 @@ public sealed class MotionMatchingMotionNode : MotionNode
     public override void CollectEvents(float prevNormTime, float curNormTime, float layerWeight, ICollection<ClipEvent> outEvents)
     {
         ArgumentNullException.ThrowIfNull(outEvents);
+        using EvaluationGuard guard = EnterEvaluation();
         var adapter = new CollectionEventSinkAdapter(outEvents);
-        CollectEvents(prevNormTime, curNormTime, layerWeight, ref adapter);
+        CollectEventsCore(prevNormTime, curNormTime, layerWeight, ref adapter);
     }
 
     private void UpdateSelection(float normalizedTime, ParameterStore parameters)
@@ -187,7 +205,7 @@ public sealed class MotionMatchingMotionNode : MotionNode
             ContinuityBias: _continuityBias,
             ContinuityClipIndex: _selectedClip);
 
-        int best = MotionMatching.Search(query, _database.Candidates, out _);
+        int best = _index.Search(query, out _);
         if (best < 0)
         {
             _hasSelection = true;

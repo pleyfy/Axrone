@@ -12,6 +12,10 @@ public readonly struct SimdCapabilities : IFeatureQuery, ITopologyDescriptor, IE
     private readonly SimdRegisterWidth _maxRegisterWidth;
     private readonly SimdIsaLevel _isaLevel;
     private readonly SimdArchitecture _architecture;
+    private readonly string _cpuVendorId;
+    private readonly string _cpuBrand;
+    private readonly SimdCpuHybridKind _cpuHybridKind;
+    private readonly ulong _xcr0Mask;
 
     /// <summary>Creates a capability snapshot.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
@@ -27,6 +31,29 @@ public readonly struct SimdCapabilities : IFeatureQuery, ITopologyDescriptor, IE
         _isaLevel = isaLevel;
         _maxRegisterWidth = maxRegisterWidth;
         _alignment = alignment;
+        _cpuVendorId = string.Empty;
+        _cpuBrand = string.Empty;
+        _cpuHybridKind = SimdCpuHybridKind.None;
+        _xcr0Mask = 0;
+    }
+
+    /// <summary>Creates a capability snapshot with CPU identity diagnostics attached.</summary>
+    internal SimdCapabilities(
+        FeatureBitmask256 mask,
+        SimdArchitecture architecture,
+        SimdIsaLevel isaLevel,
+        SimdRegisterWidth maxRegisterWidth,
+        SimdAlignment alignment,
+        string cpuVendorId,
+        string cpuBrand,
+        SimdCpuHybridKind cpuHybridKind,
+        ulong xcr0Mask)
+        : this(mask, architecture, isaLevel, maxRegisterWidth, alignment)
+    {
+        _cpuVendorId = cpuVendorId;
+        _cpuBrand = cpuBrand;
+        _cpuHybridKind = cpuHybridKind;
+        _xcr0Mask = xcr0Mask;
     }
 
     /// <summary>Feature mask, returned by copy (32 bytes, register-friendly).</summary>
@@ -63,6 +90,18 @@ public readonly struct SimdCapabilities : IFeatureQuery, ITopologyDescriptor, IE
         [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
         get => _alignment;
     }
+
+    /// <summary>CPU vendor identification string (CPUID leaf 0), or empty when not probed.</summary>
+    public string CpuVendorId => _cpuVendorId ?? string.Empty;
+
+    /// <summary>CPU brand string (CPUID leaves 0x80000002-4, trimmed), or empty when not probed.</summary>
+    public string CpuBrand => _cpuBrand ?? string.Empty;
+
+    /// <summary>Hybrid core kind of the probing core; diagnostics only, never dispatch input.</summary>
+    public SimdCpuHybridKind CpuHybridKind => _cpuHybridKind;
+
+    /// <summary>XCR0 state mask from CPUID leaf 0xD, or 0 when unavailable. Diagnostics only.</summary>
+    public ulong Xcr0Mask => _xcr0Mask;
 
     /// <inheritdoc/>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
@@ -357,6 +396,25 @@ public static class SimdFeatureExtensions
         SimdFeature.X86Base => "X86-Base",
         SimdFeature.Avx10v1 => "AVX10.1",
         SimdFeature.Avx10v2 => "AVX10.2",
+        SimdFeature.Avx512FVL => "AVX-512F.VL",
+        SimdFeature.Avx512CDVL => "AVX-512CD.VL",
+        SimdFeature.Avx512BWVL => "AVX-512BW.VL",
+        SimdFeature.Avx512DQVL => "AVX-512DQ.VL",
+        SimdFeature.Avx512VbmiVL => "AVX-512VBMI.VL",
+        SimdFeature.Avx512Vbmi2VL => "AVX-512VBMI2.VL",
+        SimdFeature.AvxVnniInt8V512 => "AVX-VNNI-INT8.V512",
+        SimdFeature.AvxVnniInt16V512 => "AVX-VNNI-INT16.V512",
+        SimdFeature.GfniV256 => "GFNI.V256",
+        SimdFeature.GfniV512 => "GFNI.V512",
+        SimdFeature.PclmulqdqV256 => "PCLMULQDQ.V256",
+        SimdFeature.PclmulqdqV512 => "PCLMULQDQ.V512",
+        SimdFeature.Avx10v1V512 => "AVX10.1.V512",
+        SimdFeature.Avx10v2V512 => "AVX10.2.V512",
+        SimdFeature.Popcnt64 => "POPCNT.X64",
+        SimdFeature.Lzcnt64 => "LZCNT.X64",
+        SimdFeature.Bmi1_64 => "BMI1.X64",
+        SimdFeature.Bmi2_64 => "BMI2.X64",
+        SimdFeature.X86Base64 => "X86-Base.X64",
         SimdFeature.ArmBase => "ARM-Base",
         SimdFeature.AdvSimd => "ARM AdvSIMD (NEON)",
         SimdFeature.ArmAes => "ARM AES",

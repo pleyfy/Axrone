@@ -129,6 +129,12 @@ public class QuatMathTests
         Quat half = Quat.Slerp(a, b, 0.5f);
         half.Length().Should().BeApproximately(1f, 1e-5f);
         Quat.Angle(a, half).Should().BeApproximately(MathF.PI / 4f, 1e-4f);
+
+        Quat fast = Quat.SlerpFast(a, b, 0.5f);
+        fast.Length().Should().BeApproximately(1f, 1e-5f);
+        Quat.Angle(fast, half).Should().BeLessThan(1e-4f);
+        Quat.SlerpFast(a, b, 0f).Should().Be(a);
+        Quat.SlerpFast(a, b, 1f).Should().Be(b);
     }
 
     [Fact]

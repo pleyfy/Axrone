@@ -326,6 +326,12 @@ public sealed class SpatialHashGrid2D<T>
     private readonly record struct CellRange(int MinX, int MinY, int MaxX, int MaxY);
 }
 
+internal interface ISpatialHashBoundedVisitor<T> : ISpatialHashItemVisitor<T>
+    where T : unmanaged, IEquatable<T>
+{
+    float MaxDistance { get; }
+}
+
 /// <summary>
 /// Uniform-grid index of 3D boxes used as the 3D raycast broadphase. Queries are
 /// allocation-free; the ray form walks cells with the Amanatides-Woo DDA.
@@ -334,10 +340,30 @@ public sealed class SpatialHashGrid2D<T>
 public sealed class SpatialHashGrid3D<T>
     where T : unmanaged, IEquatable<T>
 {
+    private struct CellSlot
+    {
+        public CellKey Key;
+        public int Head;
+        public byte State; // 0 = empty, 1 = occupied, 2 = tombstone
+    }
+
+    private struct Node
+    {
+        public T Item;
+        public int Next;
+    }
+
+    private const int InitialCellCapacity = 64;
+
     private readonly float _cellSize;
     private readonly float _invCellSize;
-    private readonly Dictionary<CellKey, List<T>> _cells = [];
     private readonly Dictionary<T, Aabb3D> _bounds = [];
+    private CellSlot[] _cellTable = new CellSlot[InitialCellCapacity];
+    private int _cellCount;
+    private int _cellUsedAndTombstones;
+    private Node[] _nodes = new Node[64];
+    private int _nodeCount;
+    private int _freeNodeHead = -1;
 
     /// <summary>Creates a grid.</summary>
     /// <param name="cellSize">Cell size in world units.</param>
@@ -353,7 +379,7 @@ public sealed class SpatialHashGrid3D<T>
     }
 
     /// <summary>Gets the number of non-empty cells.</summary>
-    public int CellCount => _cells.Count;
+    public int CellCount => _cellCount;
 
     /// <summary>Gets the number of indexed items.</summary>
     public int ItemCount => _bounds.Count;
@@ -438,15 +464,11 @@ public sealed class SpatialHashGrid3D<T>
             {
                 for (var x = range.MinX; x <= range.MaxX; x++)
                 {
-                    if (!_cells.TryGetValue(new CellKey(x, y, z), out List<T>? bucket))
+                    int nodeIdx = FindCellHead(x, y, z);
+                    while (nodeIdx >= 0 && count < results.Length)
                     {
-                        continue;
-                    }
-
-                    Span<T> items = CollectionsMarshal.AsSpan(bucket);
-                    for (var index = 0; index < items.Length && count < results.Length; index++)
-                    {
-                        results[count++] = items[index];
+                        results[count++] = _nodes[nodeIdx].Item;
+                        nodeIdx = _nodes[nodeIdx].Next;
                     }
 
                     if (count == results.Length)
@@ -490,6 +512,10 @@ public sealed class SpatialHashGrid3D<T>
 
         return true;
     }
+
+    internal bool RaycastBounded<TVisitor>(in Ray3D ray, float maxDistance, ref TVisitor visitor)
+        where TVisitor : ISpatialHashBoundedVisitor<T>, allows ref struct =>
+        RaycastCoreBounded(in ray, maxDistance, default, false, ref visitor);
 
     /// <summary>Reports every item the ray reaches, walking one cell at a time.</summary>
     /// <typeparam name="TVisitor">Ref-struct visitor.</typeparam>
@@ -604,28 +630,113 @@ public sealed class SpatialHashGrid3D<T>
         return true;
     }
 
+    private bool RaycastCoreBounded<TVisitor>(
+        in Ray3D ray,
+        float maxDistance,
+        Vec3 expansion,
+        bool expanded,
+        ref TVisitor visitor)
+        where TVisitor : ISpatialHashBoundedVisitor<T>, allows ref struct
+    {
+        if (!float.IsFinite(maxDistance) || maxDistance < 0f)
+        {
+            ThrowHelper.ThrowArgumentOutOfRange(nameof(maxDistance));
+        }
+
+        float originX = ray.Origin.X;
+        float originY = ray.Origin.Y;
+        float originZ = ray.Origin.Z;
+        var cellX = (int)MathF.Floor(originX * _invCellSize);
+        var cellY = (int)MathF.Floor(originY * _invCellSize);
+        var cellZ = (int)MathF.Floor(originZ * _invCellSize);
+
+        float directionX = ray.Direction.X;
+        float directionY = ray.Direction.Y;
+        float directionZ = ray.Direction.Z;
+        int stepX = directionX > 0f ? 1 : directionX < 0f ? -1 : 0;
+        int stepY = directionY > 0f ? 1 : directionY < 0f ? -1 : 0;
+        int stepZ = directionZ > 0f ? 1 : directionZ < 0f ? -1 : 0;
+        float deltaX = stepX != 0 ? _cellSize / MathF.Abs(directionX) : float.PositiveInfinity;
+        float deltaY = stepY != 0 ? _cellSize / MathF.Abs(directionY) : float.PositiveInfinity;
+        float deltaZ = stepZ != 0 ? _cellSize / MathF.Abs(directionZ) : float.PositiveInfinity;
+        float nextX = stepX != 0
+            ? ((((stepX > 0 ? cellX + 1 : cellX) * _cellSize) - originX) / directionX)
+            : float.PositiveInfinity;
+        float nextY = stepY != 0
+            ? ((((stepY > 0 ? cellY + 1 : cellY) * _cellSize) - originY) / directionY)
+            : float.PositiveInfinity;
+        float nextZ = stepZ != 0
+            ? ((((stepZ > 0 ? cellZ + 1 : cellZ) * _cellSize) - originZ) / directionZ)
+            : float.PositiveInfinity;
+
+        while (true)
+        {
+            bool keepGoing = expanded
+                ? VisitExpandedCell(cellX, cellY, cellZ, expansion, ref visitor)
+                : VisitCell(cellX, cellY, cellZ, ref visitor);
+            if (!keepGoing)
+            {
+                return false;
+            }
+
+            float limit = MathF.Min(maxDistance, visitor.MaxDistance);
+            float boundary = MathF.Min(nextX, MathF.Min(nextY, nextZ));
+            if (!(boundary <= limit))
+            {
+                break;
+            }
+
+            if (nextX < nextY)
+            {
+                if (nextX < nextZ)
+                {
+                    cellX += stepX;
+                    nextX += deltaX;
+                }
+                else
+                {
+                    cellZ += stepZ;
+                    nextZ += deltaZ;
+                }
+            }
+            else if (nextY < nextZ)
+            {
+                cellY += stepY;
+                nextY += deltaY;
+            }
+            else
+            {
+                cellZ += stepZ;
+                nextZ += deltaZ;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>Removes every item.</summary>
     public void Clear()
     {
-        _cells.Clear();
+        Array.Clear(_cellTable);
+        _cellCount = 0;
+        _cellUsedAndTombstones = 0;
+        _nodeCount = 0;
+        _freeNodeHead = -1;
         _bounds.Clear();
     }
 
     private bool VisitCell<TVisitor>(int x, int y, int z, ref TVisitor visitor)
         where TVisitor : ISpatialHashItemVisitor<T>, allows ref struct
     {
-        if (!_cells.TryGetValue(new CellKey(x, y, z), out List<T>? bucket))
+        int nodeIdx = FindCellHead(x, y, z);
+        while (nodeIdx >= 0)
         {
-            return true;
-        }
-
-        Span<T> items = CollectionsMarshal.AsSpan(bucket);
-        for (var index = 0; index < items.Length; index++)
-        {
-            if (!visitor.OnItem(items[index]))
+            if (!visitor.OnItem(_nodes[nodeIdx].Item))
             {
                 return false;
             }
+
+            nodeIdx = _nodes[nodeIdx].Next;
         }
 
         return true;
@@ -668,14 +779,7 @@ public sealed class SpatialHashGrid3D<T>
             {
                 for (var x = range.MinX; x <= range.MaxX; x++)
                 {
-                    var key = new CellKey(x, y, z);
-                    if (!_cells.TryGetValue(key, out List<T>? bucket))
-                    {
-                        bucket = [];
-                        _cells.Add(key, bucket);
-                    }
-
-                    bucket.Add(item);
+                    InsertCellItem(x, y, z, item);
                 }
             }
         }
@@ -690,20 +794,189 @@ public sealed class SpatialHashGrid3D<T>
             {
                 for (var x = range.MinX; x <= range.MaxX; x++)
                 {
-                    var key = new CellKey(x, y, z);
-                    if (!_cells.TryGetValue(key, out List<T>? bucket))
-                    {
-                        continue;
-                    }
-
-                    bucket.Remove(item);
-                    if (bucket.Count == 0)
-                    {
-                        _cells.Remove(key);
-                    }
+                    RemoveCellItem(x, y, z, item);
                 }
             }
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint HashCell(int x, int y, int z)
+    {
+        uint h = ((uint)x * 73856093U) ^ ((uint)y * 19349663U) ^ ((uint)z * 83492791U);
+        h ^= h >> 16;
+        h *= 0x85ebca6bU;
+        h ^= h >> 13;
+        return h;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int FindCellHead(int x, int y, int z)
+    {
+        int mask = _cellTable.Length - 1;
+        int idx = (int)(HashCell(x, y, z) & (uint)mask);
+        while (true)
+        {
+            ref CellSlot slot = ref _cellTable[idx];
+            if (slot.State == 0)
+            {
+                return -1;
+            }
+
+            if (slot.State == 1 && slot.Key.X == x && slot.Key.Y == y && slot.Key.Z == z)
+            {
+                return slot.Head;
+            }
+
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    private int AllocNode(T item, int next)
+    {
+        int nodeIdx;
+        if (_freeNodeHead >= 0)
+        {
+            nodeIdx = _freeNodeHead;
+            _freeNodeHead = _nodes[nodeIdx].Next;
+        }
+        else
+        {
+            if (_nodeCount == _nodes.Length)
+            {
+                Array.Resize(ref _nodes, _nodes.Length * 2);
+            }
+
+            nodeIdx = _nodeCount++;
+        }
+
+        _nodes[nodeIdx] = new Node { Item = item, Next = next };
+        return nodeIdx;
+    }
+
+    private void InsertCellItem(int x, int y, int z, T item)
+    {
+        if (_cellUsedAndTombstones * 2 >= _cellTable.Length)
+        {
+            RehashCells();
+        }
+
+        int mask = _cellTable.Length - 1;
+        int idx = (int)(HashCell(x, y, z) & (uint)mask);
+        int firstTombstone = -1;
+        while (true)
+        {
+            ref CellSlot slot = ref _cellTable[idx];
+            if (slot.State == 0)
+            {
+                int target = firstTombstone >= 0 ? firstTombstone : idx;
+                if (firstTombstone < 0)
+                {
+                    _cellUsedAndTombstones++;
+                }
+
+                _cellCount++;
+                _cellTable[target] = new CellSlot
+                {
+                    Key = new CellKey(x, y, z),
+                    Head = AllocNode(item, -1),
+                    State = 1,
+                };
+                return;
+            }
+
+            if (slot.State == 1 && slot.Key.X == x && slot.Key.Y == y && slot.Key.Z == z)
+            {
+                slot.Head = AllocNode(item, slot.Head);
+                return;
+            }
+
+            if (slot.State == 2 && firstTombstone < 0)
+            {
+                firstTombstone = idx;
+            }
+
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    private void RemoveCellItem(int x, int y, int z, T item)
+    {
+        int mask = _cellTable.Length - 1;
+        int idx = (int)(HashCell(x, y, z) & (uint)mask);
+        while (true)
+        {
+            ref CellSlot slot = ref _cellTable[idx];
+            if (slot.State == 0)
+            {
+                return;
+            }
+
+            if (slot.State == 1 && slot.Key.X == x && slot.Key.Y == y && slot.Key.Z == z)
+            {
+                int prev = -1;
+                int curr = slot.Head;
+                while (curr >= 0)
+                {
+                    if (_nodes[curr].Item.Equals(item))
+                    {
+                        int next = _nodes[curr].Next;
+                        if (prev < 0)
+                        {
+                            slot.Head = next;
+                        }
+                        else
+                        {
+                            _nodes[prev].Next = next;
+                        }
+
+                        _nodes[curr].Next = _freeNodeHead;
+                        _freeNodeHead = curr;
+
+                        if (slot.Head < 0)
+                        {
+                            slot.State = 2;
+                            _cellCount--;
+                        }
+
+                        return;
+                    }
+
+                    prev = curr;
+                    curr = _nodes[curr].Next;
+                }
+
+                return;
+            }
+
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    private void RehashCells()
+    {
+        int newCap = _cellCount * 4 >= _cellTable.Length ? _cellTable.Length * 2 : _cellTable.Length;
+        CellSlot[] old = _cellTable;
+        var next = new CellSlot[newCap];
+        int mask = newCap - 1;
+        for (int i = 0; i < old.Length; i++)
+        {
+            if (old[i].State != 1)
+            {
+                continue;
+            }
+
+            int idx = (int)(HashCell(old[i].Key.X, old[i].Key.Y, old[i].Key.Z) & (uint)mask);
+            while (next[idx].State == 1)
+            {
+                idx = (idx + 1) & mask;
+            }
+
+            next[idx] = old[i];
+        }
+
+        _cellTable = next;
+        _cellUsedAndTombstones = _cellCount;
     }
 
     private CellRange GetCellRange(in Aabb3D bounds)

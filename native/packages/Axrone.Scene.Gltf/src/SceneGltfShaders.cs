@@ -415,7 +415,7 @@ public static class SceneGltfShaders
 
         if (!TryClassify(id, out string? baseName))
         {
-            return SceneGltfShadersV2.TryCreate(id, names, out definition);
+            return SceneGltfModelShaders.TryCreate(id, names, out definition);
         }
 
         bool blend = id.AsSpan().Contains(BlendSuffix, StringComparison.Ordinal);

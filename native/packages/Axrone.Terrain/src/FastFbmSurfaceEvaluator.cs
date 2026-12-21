@@ -2,7 +2,7 @@ namespace Axrone.Terrain;
 
 /// <summary>
 /// Stateless gradient-noise terrain surface using four octaves of improved Perlin-style
-/// value gradients. The evaluator is a policy: <see cref="TerrainEngine{TSurface,TBackoff,TObserver}"/>
+/// value gradients. The evaluator is a policy: <see cref="TerrainEngine{TSurface,TObserver}"/>
 /// closes over it at compile time, so row evaluation has no virtual dispatch.
 /// </summary>
 public readonly struct FastFbmSurfaceEvaluator : ISurfaceEvaluator<FastFbmSurfaceEvaluator>

@@ -1,7 +1,7 @@
 namespace Axrone.Terrain;
 
 /// <summary>Mesh extraction from committed chunks.</summary>
-public partial class TerrainEngine<TSurface, TBackoff, TObserver>
+public partial class TerrainEngine<TSurface, TObserver>
 {
     /// <summary>
     /// Writes a chunk's surface mesh into caller-owned buffers. Positions are chunk-local and

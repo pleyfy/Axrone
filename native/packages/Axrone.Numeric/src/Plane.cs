@@ -77,20 +77,48 @@ public readonly struct Plane : IEquatable<Plane>, ISpanFormattable
     /// </summary>
     /// <param name="plane">The plane to transform.</param>
     /// <param name="matrix">The row-major transform.</param>
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    /// <exception cref="ArgumentException">The matrix is singular or non-finite.</exception>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static Plane Transform(Plane plane, Mat4 matrix)
     {
-        matrix.Invert(out Mat4 inverted);
+        if (TryTransform(plane, matrix, out Plane result))
+        {
+            return result;
+        }
+
+        NumericThrowHelper.ThrowArgumentException(nameof(matrix), "Matrix is singular and cannot transform a plane.");
+        return default;
+    }
+
+    /// <summary>
+    /// Tries to transform a plane by a matrix using the inverse-transpose.
+    /// Returns <see langword="false"/> without throwing when the matrix is
+    /// singular (or non-finite), leaving <paramref name="result"/> as
+    /// <c>default</c>. Hot culling/physics paths should prefer this overload.
+    /// </summary>
+    /// <param name="plane">The plane to transform.</param>
+    /// <param name="matrix">The row-major transform.</param>
+    /// <param name="result">The transformed plane, or <c>default</c> on failure.</param>
+    /// <returns>True when the transform succeeded.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static bool TryTransform(Plane plane, Mat4 matrix, out Plane result)
+    {
+        if (!matrix.Invert(out Mat4 inverted))
+        {
+            result = default;
+            return false;
+        }
 
         float x = plane.Normal.X;
         float y = plane.Normal.Y;
         float z = plane.Normal.Z;
 
-        return new Plane(
+        result = new Plane(
             (x * inverted.M11) + (y * inverted.M12) + (z * inverted.M13) + (plane.D * inverted.M14),
             (x * inverted.M21) + (y * inverted.M22) + (z * inverted.M23) + (plane.D * inverted.M24),
             (x * inverted.M31) + (y * inverted.M32) + (z * inverted.M33) + (plane.D * inverted.M34),
             (x * inverted.M41) + (y * inverted.M42) + (z * inverted.M43) + (plane.D * inverted.M44));
+        return true;
     }
 
     /// <inheritdoc/>

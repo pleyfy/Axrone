@@ -48,8 +48,8 @@ public interface IArenaInspector
     ChunkEnumerable Chunks { get; }
 }
 
-/// <summary>Lifecycle half: rewind, drain and dispose.</summary>
-public interface IArenaLifecycle : IDisposable, IAsyncDisposable
+/// <summary>Lifecycle half: rewind, reset and dispose.</summary>
+public interface IArenaLifecycle : IDisposable
 {
     /// <summary>Captures the current head position.</summary>
     ArenaMarker CreateMarker();
@@ -59,12 +59,6 @@ public interface IArenaLifecycle : IDisposable, IAsyncDisposable
 
     /// <summary>Returns the arena to empty, keeping the first chunk.</summary>
     void Reset();
-
-    /// <summary>Closes the stream, optionally faulted.</summary>
-    void Complete(Exception? error = null);
-
-    /// <summary>Awaits in-flight allocations.</summary>
-    ValueTask DrainAsync(CancellationToken cancellationToken = default);
 }
 
 /// <summary>Full unified-arena contract.</summary>

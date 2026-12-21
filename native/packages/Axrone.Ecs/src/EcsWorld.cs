@@ -139,21 +139,7 @@ public sealed partial class World : IDisposable
 
             int newRow = nextArch.AllocateRow(entity);
 
-            for (ushort c = 0; c < 256; c++)
-            {
-                if (c == compId.Value)
-                {
-                    continue;
-                }
-
-                ComponentId cid = new(c);
-                if (currentArch.Mask.IsSet(cid))
-                {
-                    IComponentColumn srcCol = currentArch.GetColumn(cid)!;
-                    IComponentColumn dstCol = nextArch.GetColumn(cid)!;
-                    srcCol.CopyTo(loc.Row, dstCol, newRow);
-                }
-            }
+            CopyMaskedColumns(currentArch.Mask, compId, currentArch, loc.Row, nextArch, newRow);
 
             nextArch.GetColumn<T>()!.Set(newRow, in component);
             nextArch.GetColumn<T>()!.MarkAdded(newRow, Tick);
@@ -204,21 +190,7 @@ public sealed partial class World : IDisposable
 
             int newRow = nextArch.AllocateRow(entity);
 
-            for (ushort c = 0; c < 256; c++)
-            {
-                if (c == compId.Value)
-                {
-                    continue;
-                }
-
-                ComponentId cid = new(c);
-                if (nextArch.Mask.IsSet(cid))
-                {
-                    IComponentColumn srcCol = currentArch.GetColumn(cid)!;
-                    IComponentColumn dstCol = nextArch.GetColumn(cid)!;
-                    srcCol.CopyTo(loc.Row, dstCol, newRow);
-                }
-            }
+            CopyMaskedColumns(nextArch.Mask, compId, currentArch, loc.Row, nextArch, newRow);
 
             if (currentArch.RemoveRow(loc.Row, out Entity movedEntity))
             {
@@ -229,6 +201,46 @@ public sealed partial class World : IDisposable
             _removals.Record(entity, compId, Tick);
             OnSingletonComponentRemoved(compId, in entity);
             BumpRenderRevision();
+        }
+    }
+
+    private static void CopyMaskedColumns(
+        ComponentMask mask,
+        ComponentId skipId,
+        Archetype srcArch,
+        int srcRow,
+        Archetype dstArch,
+        int dstRow)
+    {
+        CopyWordColumns(mask.B0, 0, skipId, srcArch, srcRow, dstArch, dstRow);
+        CopyWordColumns(mask.B1, 64, skipId, srcArch, srcRow, dstArch, dstRow);
+        CopyWordColumns(mask.B2, 128, skipId, srcArch, srcRow, dstArch, dstRow);
+        CopyWordColumns(mask.B3, 192, skipId, srcArch, srcRow, dstArch, dstRow);
+    }
+
+    private static void CopyWordColumns(
+        ulong word,
+        int baseOffset,
+        ComponentId skipId,
+        Archetype srcArch,
+        int srcRow,
+        Archetype dstArch,
+        int dstRow)
+    {
+        while (word != 0)
+        {
+            int bit = System.Numerics.BitOperations.TrailingZeroCount(word);
+            word &= word - 1;
+            ushort c = (ushort)(baseOffset + bit);
+            if (c == skipId.Value)
+            {
+                continue;
+            }
+
+            ComponentId cid = new(c);
+            IComponentColumn srcCol = srcArch.GetColumn(cid)!;
+            IComponentColumn dstCol = dstArch.GetColumn(cid)!;
+            srcCol.CopyTo(srcRow, dstCol, dstRow);
         }
     }
 

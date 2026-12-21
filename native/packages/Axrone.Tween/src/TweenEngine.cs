@@ -1,6 +1,5 @@
 namespace Axrone.Tween;
 
-using System.Runtime.ExceptionServices;
 using Axrone.Utility.Backoff.SpinPolicies;
 
 /// <summary>
@@ -8,11 +7,6 @@ using Axrone.Utility.Backoff.SpinPolicies;
 /// </summary>
 public sealed class TweenEngine : IDisposable
 {
-    private const int StateRunning = 0;
-    private const int StateCompleting = 1;
-    private const int StateTerminated = 2;
-    private const int StateFaulted = 3;
-
     private const int RecentSettledCapacity = 64;
 
     private readonly TweenStore _store;
@@ -23,8 +17,6 @@ public sealed class TweenEngine : IDisposable
     private readonly Dictionary<TweenId, List<TaskCompletionSource<bool>>> _awaiters = new();
     private readonly Queue<(TweenId Id, bool Completed)> _recentlySettled = new();
     private float _timeScale = 1.0f;
-    private int _state;
-    private ExceptionDispatchInfo? _fault;
     private int _disposed;
 
     /// <summary>Creates an engine.</summary>
@@ -70,8 +62,7 @@ public sealed class TweenEngine : IDisposable
     /// </summary>
     public bool TryPlay(TweenSpec spec, out TweenHandle handle)
     {
-        ThrowIfFaulted();
-        if (Volatile.Read(ref _state) != StateRunning)
+        if (Volatile.Read(ref _disposed) != 0)
         {
             handle = default;
             return false;
@@ -111,19 +102,14 @@ public sealed class TweenEngine : IDisposable
         return true;
     }
 
-    /// <summary>Schedules a spec, spinning while full. Throws once completed.</summary>
+    /// <summary>Schedules a spec, spinning while full. Throws once disposed.</summary>
     public TweenHandle Play(TweenSpec spec)
     {
         ProgressiveSpinBackoff.Initialize(out int backoff);
         TweenHandle handle = default;
         while (!TryPlay(spec, out handle))
         {
-            ThrowIfFaulted();
-            if (Volatile.Read(ref _state) != StateRunning)
-            {
-                ThrowHelper.ThrowInvalidOperation("The tween engine has completed and no longer accepts schedules.");
-            }
-
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             ProgressiveSpinBackoff.Advance(ref backoff);
         }
 
@@ -137,8 +123,7 @@ public sealed class TweenEngine : IDisposable
     public void Update(DurationNs delta)
     {
         long start = Stopwatch.GetTimestamp();
-        ThrowIfFaulted();
-        if (Volatile.Read(ref _state) == StateTerminated)
+        if (Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
@@ -156,6 +141,15 @@ public sealed class TweenEngine : IDisposable
 
         _telemetry.RecordTick((Stopwatch.GetTimestamp() - start) * 1000d / Stopwatch.Frequency);
     }
+
+    /// <summary>
+    /// Bulk pull of the live tween values, four lanes each in tick order; returns the number of
+    /// tweens written. Consumers that only need the current value should sample here rather than
+    /// carry one OnUpdate closure per tween: the closure indirection is per-tween work that grows
+    /// with the set, while this is one sequential read of the store's own lane array. A destination
+    /// shorter than ActiveCount * 4 truncates, so one buffer sized up front lasts the whole run.
+    /// </summary>
+    public int SampleCurrents(Span<float> destination) => _store.SampleCurrents(destination);
 
     /// <summary>
     /// Awaits termination: true for natural completion, false for cancel/fault/unknown outcome.
@@ -218,7 +212,10 @@ public sealed class TweenEngine : IDisposable
                 _recentlySettled.Dequeue();
             }
 
-            if (_awaiters.Remove(id, out list))
+            // Probing the dictionary is pure overhead when nobody ever awaited, which is the normal
+            // case for a bulk schedule. The recent-settled ring above stays unconditional: AwaitAsync
+            // consults it for a tween that settled before the caller arrived.
+            if (_awaiters.Count != 0 && _awaiters.Remove(id, out list))
             {
                 for (int i = 0; i < list.Count; i++)
                 {
@@ -308,24 +305,6 @@ public sealed class TweenEngine : IDisposable
     /// <summary>Moves the play head to zero, preserving state.</summary>
     public bool Rewind(TweenId id) => Goto(id, DurationNs.Zero);
 
-    /// <summary>Stops accepting schedules; in-flight tweens keep ticking until terminated.</summary>
-    public void Complete(Exception? error = null)
-    {
-        if (error is not null)
-        {
-            _fault = ExceptionDispatchInfo.Capture(error);
-            Volatile.Write(ref _state, StateFaulted);
-            TweenEventSource.Log.FaultOccurred(error.GetType().Name, error.Message);
-        }
-        else
-        {
-            Interlocked.CompareExchange(ref _state, StateCompleting, StateRunning);
-        }
-    }
-
-    /// <summary>Rethrows the terminal fault captured by <see cref="Complete(Exception?)"/>.</summary>
-    public void ThrowIfFaulted() => _fault?.Throw();
-
     /// <inheritdoc/>
     public void Dispose()
     {
@@ -334,7 +313,6 @@ public sealed class TweenEngine : IDisposable
             return;
         }
 
-        Complete();
         _store.Dispose();
         _telemetry.Dispose();
     }

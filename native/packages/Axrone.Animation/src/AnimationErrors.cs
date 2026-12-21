@@ -36,13 +36,13 @@ public enum AnimationErrorCode
     /// <summary>Blend node has no children.</summary>
     CompilationEmptyChildren = 10,
 
-    /// <summary>Motion graph contains a cycle.</summary>
+    /// <summary>Reserved (never emitted); kept so persisted codes stay stable.</summary>
     CompilationCyclicState = 11,
 
-    /// <summary>Bone name does not resolve.</summary>
+    /// <summary>Reserved (never emitted); kept so persisted codes stay stable.</summary>
     ResolutionBoneNotFound = 12,
 
-    /// <summary>Clip id does not resolve.</summary>
+    /// <summary>Reserved (never emitted); kept so persisted codes stay stable.</summary>
     ResolutionClipNotFound = 13,
 
     /// <summary>Unknown motion kind.</summary>
@@ -89,6 +89,15 @@ public enum AnimationErrorCode
 
     /// <summary>Freeform blend points are duplicated or produce no usable triangle.</summary>
     CompilationBlendDegenerate = 28,
+
+    /// <summary>Frame arena capacity is not positive.</summary>
+    ValidationArenaCapacity = 29,
+
+    /// <summary>Bone name is empty.</summary>
+    ValidationRigEmptyBoneName = 30,
+
+    /// <summary>A motion node was entered while already evaluating (nested or concurrent).</summary>
+    EvaluationReentrancy = 31,
 }
 
 /// <summary>Base animation failure carrying a machine-readable code.</summary>

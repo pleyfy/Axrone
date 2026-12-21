@@ -158,11 +158,29 @@ public struct SceneTransform3D : ISceneDataComponent
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public void ComposeLocalMatrix(out Mat4 matrix)
     {
-        Mat4 scale = Mat4.CreateScale(Scale);
-        Mat4 rotation = Mat4.CreateFromQuaternion(Rotation);
-        Mat4 translation = Mat4.CreateTranslation(Position);
+        float qx = Rotation.X;
+        float qy = Rotation.Y;
+        float qz = Rotation.Z;
+        float qw = Rotation.W;
 
-        Mat4.Multiply(in scale, in rotation, out Mat4 scaledRotation);
-        Mat4.Multiply(in scaledRotation, in translation, out matrix);
+        float xx = qx * qx;
+        float yy = qy * qy;
+        float zz = qz * qz;
+        float xy = qx * qy;
+        float wz = qz * qw;
+        float xz = qz * qx;
+        float wy = qy * qw;
+        float yz = qy * qz;
+        float wx = qx * qw;
+
+        float sx = Scale.X;
+        float sy = Scale.Y;
+        float sz = Scale.Z;
+
+        matrix = new Mat4(
+            (1.0f - (2.0f * (yy + zz))) * sx, (2.0f * (xy + wz)) * sx, (2.0f * (xz - wy)) * sx, 0.0f,
+            (2.0f * (xy - wz)) * sy, (1.0f - (2.0f * (zz + xx))) * sy, (2.0f * (yz + wx)) * sy, 0.0f,
+            (2.0f * (xz + wy)) * sz, (2.0f * (yz - wx)) * sz, (1.0f - (2.0f * (yy + xx))) * sz, 0.0f,
+            Position.X, Position.Y, Position.Z, 1.0f);
     }
 }

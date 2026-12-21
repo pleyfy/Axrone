@@ -148,6 +148,21 @@ public readonly struct WorldDef
 
     /// <summary>Whether each step clears accumulated forces after applying them.</summary>
     public bool AutoClearForces { get; init; } = true;
+
+    /// <summary>Worker thread count for parallel narrowphase and island solving (1 = serial).</summary>
+    public int WorkerThreads
+    {
+        get => field;
+        init
+        {
+            if (value < 1)
+            {
+                ThrowHelper.ThrowInvalidOperation("Worker threads must be at least 1.");
+            }
+
+            field = value;
+        }
+    } = 1;
 }
 
 /// <summary>
@@ -272,9 +287,27 @@ public sealed class World : IDisposable
     private int _currentPairCount;
     private BroadPair[] _stepPairs;
     private int _stepPairCount;
+    private bool _broadphaseSynced;
+    private readonly PhysicsJobSystem? _jobs;
+    private readonly Solver3DJobState? _contactJobState;
+    private readonly JointJobState? _jointJobState;
+    private Contact3D[][]? _workerContacts;
+    private int[]? _workerContactCounts;
+    private BroadPair[][]? _workerPairs;
+    private int[]? _workerPairCounts;
+    private BvhPairSeed[]? _bvhSeeds;
+    private int _bvhSeedCount;
+
+    /// <summary>Configured worker thread count (1 = serial).</summary>
+    public int WorkerThreads { get; }
     private CarriedTuning[] _carriedTunings;
     private int _carriedTuningCount;
     private int[] _matchedPrevious;
+    private ulong[] _prevHashKeys = [];
+    private int[] _prevHashValues = [];
+    private int[] _prevHashStamps = [];
+    private bool[] _stepPairAlive = [];
+    private int _prevHashGeneration;
     private int[] _wakeWorklist = [];
     private int[] _wakeMarks = [];
     private int[] _wakeRowStart = [];
@@ -346,6 +379,13 @@ public sealed class World : IDisposable
         MaxCcdSubsteps = definition.MaxCcdSubsteps;
         Flags = definition.Flags;
         AutoClearForces = definition.AutoClearForces;
+        WorkerThreads = definition.WorkerThreads;
+        if (WorkerThreads > 1)
+        {
+            _jobs = new PhysicsJobSystem(WorkerThreads);
+            _contactJobState = new Solver3DJobState();
+            _jointJobState = new JointJobState();
+        }
         _bodies = new BodyStore();
         _shapes = new ShapeStore();
         _joints = new JointStore();
@@ -881,9 +921,10 @@ public sealed class World : IDisposable
         _impulseEventCount = 0;
         SnapshotStepPairs();
 
+        bool sweptCcd = slices > 1 && (Flags & SolverFlags.SubStepping) == 0;
         for (int slice = 0; slice < slices; slice++)
         {
-            StepSlice(h, slice, slices, emitImpulseNotices: slice == slices - 1);
+            StepSlice(h, dt, slice, slices, sweptCcd, emitImpulseNotices: slice == slices - 1);
         }
 
         UpdateIslands(dt);
@@ -926,9 +967,10 @@ public sealed class World : IDisposable
         _carriedTuningCount = 0;
         SnapshotStepPairs();
 
+        bool sweptCcd = slices > 1 && (Flags & SolverFlags.SubStepping) == 0;
         for (int slice = 0; slice < slices; slice++)
         {
-            StepSliceCallback(h, slice, slices, slice == 0, slice == slices - 1, handler, ref context);
+            StepSliceCallback(h, dt, slice, slices, sweptCcd, slice == 0, slice == slices - 1, handler, ref context);
         }
 
         UpdateIslands(dt);
@@ -978,6 +1020,7 @@ public sealed class World : IDisposable
         }
 
         _tree.Dispose();
+        _jobs?.Dispose();
     }
 
     /// <summary>Canonical shape pair, ordered by raw identity.</summary>
@@ -1005,7 +1048,7 @@ public sealed class World : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void StepSlice(float h, int slice, int slices, bool emitImpulseNotices)
+    private void StepSlice(float h, float fullDt, int slice, int slices, bool sweptCcd, bool emitImpulseNotices)
     {
         int velocitySweeps = SweepBudget(VelocityIterations, slice, slices);
         int positionSweeps = SweepBudget(PositionIterations, slice, slices);
@@ -1013,22 +1056,29 @@ public sealed class World : IDisposable
         bool pushPositions = (Flags & SolverFlags.PositionCorrection) != 0;
 
         DrainWakeTriggers();
-        _bodies.IntegrateVelocities(h, Gravity, AutoClearForces);
-        CollectSliceContacts();
+        if (WorkerThreads > 1 && _bodies.Count >= 256)
+        {
+            _bodies.IntegrateVelocitiesParallel(h, Gravity, AutoClearForces, WorkerThreads);
+        }
+        else
+        {
+            _bodies.IntegrateVelocities(h, Gravity, AutoClearForces);
+        }
+        bool syncBroadphase = !sweptCcd && slice == 0 && (!_broadphaseSynced || _bodies.HasExternalDynamicMove);
+        CollectSliceContacts(syncBroadphase, sweptCcd, slice, fullDt);
 
         Span<Contact3D> span = _contacts.AsSpan(0, _contactCount);
         if (solveVelocities)
         {
             ContactSolver.InitVelocityConstraints(_bodies, _shapes, span);
             LastVelocitySweeps += velocitySweeps;
-            ContactSolver.SolveVelocityPass(_bodies, _shapes, span, velocitySweeps);
+            ContactSolver.SolveVelocityPass(_bodies, _shapes, span, velocitySweeps, _jobs, _contactJobState);
         }
 
-        JointSolver.SolveSpringPass(_bodies, _joints, h);
-
-        for (int iteration = 0; iteration < velocitySweeps; iteration++)
+        if (_joints.Count > 0)
         {
-            JointSolver.SolveVelocityPass(_bodies, _joints, h);
+            JointSolver.SolveSpringPass(_bodies, _joints, h);
+            JointSolver.SolveVelocity(_bodies, _joints, h, velocitySweeps, _jobs, _jointJobState);
         }
 
         if (emitImpulseNotices)
@@ -1046,7 +1096,16 @@ public sealed class World : IDisposable
             ContactSolver.SolvePositions(_bodies, span, positionSweeps);
         }
 
-        JointSolver.SolvePositionPass(_bodies, _joints);
+        if (_joints.Count > 0)
+        {
+            JointSolver.SolvePositionPass(_bodies, _joints);
+        }
+
+        if (!sweptCcd || slice == slices - 1)
+        {
+            SyncAwakeBodies();
+            _broadphaseSynced = true;
+        }
     }
 
     /// <summary>
@@ -1075,12 +1134,23 @@ public sealed class World : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void IntegrateSlicePositions(float h, int slices)
     {
-        _bodies.IntegratePositions(
-            h,
-            PhysicsConstants.MaxTranslation / slices,
-            PhysicsConstants.MaxRotation / slices);
+        if (WorkerThreads > 1 && _bodies.Count >= 256)
+        {
+            _bodies.IntegratePositionsParallel(
+                h,
+                PhysicsConstants.MaxTranslation / slices,
+                PhysicsConstants.MaxRotation / slices,
+                WorkerThreads);
+        }
+        else
+        {
+            _bodies.IntegratePositions(
+                h,
+                PhysicsConstants.MaxTranslation / slices,
+                PhysicsConstants.MaxRotation / slices);
+        }
+
         DrainWakeTriggers();
-        SyncAwakeBodies();
     }
 
     /// <summary>
@@ -1092,27 +1162,65 @@ public sealed class World : IDisposable
     /// witness of the same touch.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void CollectSliceContacts()
+    private void CollectSliceContacts(bool syncBroadphase, bool sweptCcd, int slice, float fullDt)
     {
-        SyncAwakeBodies();
+        bool useCachedSweptPairs = sweptCcd && slice > 0;
+        if (useCachedSweptPairs)
+        {
+            for (int i = 0; i < _currentPairCount; i++)
+            {
+                BroadPair pair = _currentPairs[i];
+                _shapes.RefreshShape(_bodies, pair.First);
+                _shapes.RefreshShape(_bodies, pair.Second);
+            }
+
+            if (_previousCount > 0)
+            {
+                float remainingDt = fullDt * (1.0f - ((float)slice / Math.Max(1, LastCcdSlices)));
+                RequeryBouncedBodies(remainingDt);
+            }
+        }
+        else
+        {
+            if (sweptCcd)
+            {
+                SyncSweptAwakeBodies(fullDt);
+                _bodies.HasExternalDynamicMove = false;
+            }
+            else if (syncBroadphase)
+            {
+                SyncAwakeBodies();
+                _bodies.HasExternalDynamicMove = false;
+            }
+        }
 
         Contact3D[] built = _previous;
         _previous = _contacts;
         _previousCount = _contactCount;
         _contacts = built;
         _contactCount = 0;
-        _currentPairCount = 0;
 
-        var collector = new PairCollector();
-        World self = this;
-        _tree.FindPairs(ref collector, ref self);
-
-        for (int i = 0; i < _currentPairCount; i++)
+        if (!useCachedSweptPairs)
         {
-            BroadPair pair = _currentPairs[i];
-            if (TryBuildContact(pair.First, pair.Second, out Contact3D contact))
+            _currentPairCount = 0;
+            var collector = new PairCollector();
+            World self = this;
+            _tree.FindPairs(ref collector, ref self);
+        }
+
+        if (WorkerThreads > 1 && _currentPairCount >= 256)
+        {
+            CollectContactsParallel();
+        }
+        else
+        {
+            for (int i = 0; i < _currentPairCount; i++)
             {
-                AddContact(contact);
+                BroadPair pair = _currentPairs[i];
+                if (TryBuildContact(pair.First, pair.Second, out Contact3D contact))
+                {
+                    AddContact(contact);
+                }
             }
         }
 
@@ -1123,10 +1231,20 @@ public sealed class World : IDisposable
         }
 
         Array.Clear(_matchedPrevious, 0, _previousCount);
+        bool hasPrevious = _previousCount > 0;
+        if (hasPrevious)
+        {
+            PreparePreviousHashTable(_previousCount);
+            for (int j = 0; j < _previousCount; j++)
+            {
+                InsertPreviousHash(PackPairKey(_previous[j].ShapeA, _previous[j].ShapeB), j);
+            }
+        }
+
         BeginWakePropagation();
         for (int i = 0; i < _contactCount; i++)
         {
-            int match = FindPrevious(_contacts[i].ShapeA, _contacts[i].ShapeB);
+            int match = hasPrevious ? FindPreviousHash(PackPairKey(_contacts[i].ShapeA, _contacts[i].ShapeB)) : -1;
             if (match < 0)
             {
                 WakePair(_contacts[i].BodyA, _contacts[i].BodyB);
@@ -1245,6 +1363,156 @@ public sealed class World : IDisposable
         return (x * x) + (y * y) + (z * z) > BandSquared;
     }
 
+    private struct WorkerPairCollector : IPairVisitor<ShapeId, WorkerPairContext>
+    {
+        public bool OnPair(SpatialItemId idA, ShapeId dataA, SpatialItemId idB, ShapeId dataB, ref WorkerPairContext context)
+        {
+            ShapeId first = dataA.RawValue <= dataB.RawValue ? dataA : dataB;
+            ShapeId second = dataA.RawValue <= dataB.RawValue ? dataB : dataA;
+            if (context.Count >= context.Buffer.Length)
+            {
+                Array.Resize(ref context.Buffer, context.Buffer.Length * 2);
+            }
+
+            context.Buffer[context.Count++] = new BroadPair(first, second);
+            return true;
+        }
+    }
+
+    private struct WorkerPairContext
+    {
+        public BroadPair[] Buffer;
+        public int Count;
+    }
+
+    // Deliberately not wired into the step yet: seed-partitioned pair order
+    // differs from the serial traversal order, which would change contact
+    // accumulation order (and fingerprints versus the C++ WASM reference in
+    // web/packages/physics-3d-wasm). Wiring it requires a canonical pair-order
+    // decision plus a serial-vs-parallel bit-parity test first.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private unsafe void FindPairsParallel()
+    {
+        _bvhSeeds ??= new BvhPairSeed[128];
+        var rootCollector = new PairCollector();
+        World self = this;
+        int seedCount = _tree.ExpandPairSeeds(_bvhSeeds, 128, ref rootCollector, ref self);
+        if (seedCount == 0)
+        {
+            return;
+        }
+
+        _bvhSeedCount = seedCount;
+        int workers = _jobs!.WorkerCount;
+        if (_workerPairs is null || _workerPairs.Length < workers)
+        {
+            _workerPairs = new BroadPair[workers][];
+            _workerPairCounts = new int[workers];
+            for (int w = 0; w < workers; w++)
+            {
+                _workerPairs[w] = new BroadPair[InitialContactCapacity];
+            }
+        }
+
+        _jobs.Dispatch(&FindPairsWorker, this);
+
+        for (int w = 0; w < workers; w++)
+        {
+            int c = _workerPairCounts![w];
+            if (c > 0)
+            {
+                if (_currentPairCount + c > _currentPairs.Length)
+                {
+                    Array.Resize(ref _currentPairs, Math.Max(_currentPairs.Length * 2, _currentPairCount + c));
+                }
+
+                Array.Copy(_workerPairs[w], 0, _currentPairs, _currentPairCount, c);
+                _currentPairCount += c;
+            }
+        }
+    }
+
+    private static void FindPairsWorker(object? state, int workerIndex, int workerCount)
+    {
+        var world = (World)state!;
+        int seedCount = world._bvhSeedCount;
+        int start = (int)((long)workerIndex * seedCount / workerCount);
+        int end = (int)((long)(workerIndex + 1) * seedCount / workerCount);
+
+        var ctx = new WorkerPairContext
+        {
+            Buffer = world._workerPairs![workerIndex],
+            Count = 0,
+        };
+        var collector = new WorkerPairCollector();
+        var seeds = world._bvhSeeds!;
+
+        for (int i = start; i < end; i++)
+        {
+            world._tree.VisitPairSeed(seeds[i], ref collector, ref ctx);
+        }
+
+        world._workerPairs[workerIndex] = ctx.Buffer;
+        world._workerPairCounts![workerIndex] = ctx.Count;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void CollectContactsParallel()
+    {
+        int workers = Math.Min(_jobs!.WorkerCount, Math.Max(1, _currentPairCount / 64));
+        if (_workerContacts is null || _workerContacts.Length < workers)
+        {
+            _workerContacts = new Contact3D[workers][];
+            _workerContactCounts = new int[workers];
+            for (int w = 0; w < workers; w++)
+            {
+                _workerContacts[w] = new Contact3D[InitialContactCapacity];
+            }
+        }
+
+        Contact3D[][] workerBuffers = _workerContacts;
+        int[] workerCounts = _workerContactCounts!;
+        int pairCount = _currentPairCount;
+        System.Threading.Tasks.Parallel.For(0, workers, w =>
+        {
+            int start = (int)((long)w * pairCount / workers);
+            int end = (int)((long)(w + 1) * pairCount / workers);
+            Contact3D[] local = workerBuffers[w];
+            int localCount = 0;
+            for (int i = start; i < end; i++)
+            {
+                BroadPair pair = _currentPairs[i];
+                if (TryBuildContact(pair.First, pair.Second, out Contact3D contact))
+                {
+                    if (localCount >= local.Length)
+                    {
+                        Array.Resize(ref local, local.Length * 2);
+                        workerBuffers[w] = local;
+                    }
+
+                    local[localCount++] = contact;
+                }
+            }
+
+            workerCounts[w] = localCount;
+        });
+
+        for (int w = 0; w < workers; w++)
+        {
+            int c = workerCounts[w];
+            if (c > 0)
+            {
+                if (_contactCount + c > _contacts.Length)
+                {
+                    Array.Resize(ref _contacts, Math.Max(_contacts.Length * 2, _contactCount + c));
+                }
+
+                Array.Copy(workerBuffers[w], 0, _contacts, _contactCount, c);
+                _contactCount += c;
+            }
+        }
+    }
+
     /// <summary>Appends a contact to the slice's set, growing the buffer on demand.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void AddContact(in Contact3D contact)
@@ -1257,16 +1525,75 @@ public sealed class World : IDisposable
         _contacts[_contactCount++] = contact;
     }
 
-    /// <summary>Index of a carried contact naming the same shape pair, or -1.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private int FindPrevious(ShapeId shapeA, ShapeId shapeB)
+    private static ulong PackPairKey(ShapeId shapeA, ShapeId shapeB) =>
+        ((ulong)shapeA.RawValue << 32) | shapeB.RawValue;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int HashPairKey(ulong key)
     {
-        for (int j = 0; j < _previousCount; j++)
+        ulong x = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9UL;
+        return (int)(uint)(x >> 32);
+    }
+
+    private void PreparePreviousHashTable(int entryCount)
+    {
+        int minCapacity = Math.Max(16, entryCount * 2);
+        if (_prevHashKeys.Length < minCapacity)
         {
-            if (_previous[j].ShapeA == shapeA && _previous[j].ShapeB == shapeB)
+            int capacity = Math.Max(16, _prevHashKeys.Length == 0 ? 16 : _prevHashKeys.Length);
+            while (capacity < minCapacity)
             {
-                return j;
+                capacity *= 2;
             }
+
+            _prevHashKeys = new ulong[capacity];
+            _prevHashValues = new int[capacity];
+            _prevHashStamps = new int[capacity];
+            _prevHashGeneration = 1;
+            return;
+        }
+
+        int nextGen = _prevHashGeneration + 1;
+        if (nextGen == 0)
+        {
+            Array.Clear(_prevHashStamps);
+            nextGen = 1;
+        }
+
+        _prevHashGeneration = nextGen;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void InsertPreviousHash(ulong key, int value)
+    {
+        int mask = _prevHashKeys.Length - 1;
+        int slot = HashPairKey(key) & mask;
+        int gen = _prevHashGeneration;
+        while (_prevHashStamps[slot] == gen)
+        {
+            slot = (slot + 1) & mask;
+        }
+
+        _prevHashStamps[slot] = gen;
+        _prevHashKeys[slot] = key;
+        _prevHashValues[slot] = value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int FindPreviousHash(ulong key)
+    {
+        int mask = _prevHashKeys.Length - 1;
+        int idx = HashPairKey(key) & mask;
+        int gen = _prevHashGeneration;
+        while (_prevHashStamps[idx] == gen)
+        {
+            if (_prevHashKeys[idx] == key)
+            {
+                return _prevHashValues[idx];
+            }
+
+            idx = (idx + 1) & mask;
         }
 
         return -1;
@@ -1500,6 +1827,111 @@ public sealed class World : IDisposable
         }
     }
 
+    private struct BounceOverlapCollector : ISpatialVisitor<ShapeId, BounceQueryContext>
+    {
+        public bool OnOverlap(SpatialItemId itemId, ShapeId otherShape, in Aabb3D box, ref BounceQueryContext ctx)
+        {
+            if (otherShape == ctx.SelfShape)
+            {
+                return true;
+            }
+
+            ShapeId first = ctx.SelfShape.RawValue <= otherShape.RawValue ? ctx.SelfShape : otherShape;
+            ShapeId second = ctx.SelfShape.RawValue <= otherShape.RawValue ? otherShape : ctx.SelfShape;
+            BroadPair[] pairs = ctx.World._currentPairs;
+            int count = ctx.World._currentPairCount;
+            for (int i = 0; i < count; i++)
+            {
+                if (pairs[i].First == first && pairs[i].Second == second)
+                {
+                    return true;
+                }
+            }
+
+            if (count >= pairs.Length)
+            {
+                Array.Resize(ref ctx.World._currentPairs, pairs.Length * 2);
+                pairs = ctx.World._currentPairs;
+            }
+
+            pairs[ctx.World._currentPairCount++] = new BroadPair(first, second);
+            return true;
+        }
+    }
+
+    private struct BounceQueryContext
+    {
+        public World World;
+        public ShapeId SelfShape;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void RequeryBouncedBodies(float remainingDt)
+    {
+        float halfDtSq = 0.5f * remainingDt * remainingDt;
+        var collector = new BounceOverlapCollector();
+        var ctx = new BounceQueryContext { World = this };
+
+        for (int i = 0; i < _previousCount; i++)
+        {
+            RequeryBouncedBody(_previous[i].BodyA, remainingDt, halfDtSq, ref collector, ref ctx);
+            RequeryBouncedBody(_previous[i].BodyB, remainingDt, halfDtSq, ref collector, ref ctx);
+        }
+    }
+
+    private void RequeryBouncedBody(
+        BodyId bodyId, float remainingDt, float halfDtSq,
+        ref BounceOverlapCollector collector, ref BounceQueryContext ctx)
+    {
+        if (!_bodies.IsValid(bodyId))
+        {
+            return;
+        }
+
+        ref BodyState body = ref _bodies.Slot(bodyId);
+        if (body.Type == BodyType.Static || (body.Flags & (BodyFlags.Awake | BodyFlags.Active)) != (BodyFlags.Awake | BodyFlags.Active))
+        {
+            return;
+        }
+
+        Vec3 travel = (body.LinearVelocity * remainingDt) + (Gravity * halfDtSq);
+        _shapes.SyncBodySwept(_bodies, _tree, body.FirstShape, in travel);
+
+        int current = body.FirstShape;
+        while (current != -1)
+        {
+            ShapeId shapeId = ShapeId.FromIndex(current);
+            ref ShapeRecord shape = ref _shapes.Record(shapeId);
+            Aabb3D endBox = new(shape.WorldAabb.Min + travel, shape.WorldAabb.Max + travel);
+            Aabb3D swept = Aabb3D.CreateMerged(in shape.WorldAabb, in endBox);
+            ctx.SelfShape = shapeId;
+            _tree.QueryOverlaps(in swept, ref collector, ref ctx);
+            current = shape.NextShape;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SyncSweptAwakeBodies(float fullDt)
+    {
+        float halfDtSq = 0.5f * fullDt * fullDt;
+        for (int slot = 0; slot < _bodies.SlotCapacity; slot++)
+        {
+            if (!_bodies.IsSlotLive(slot))
+            {
+                continue;
+            }
+
+            ref BodyState body = ref _bodies.SlotByIndex(slot);
+            if (body.Type == BodyType.Static || (body.Flags & (BodyFlags.Awake | BodyFlags.Active)) != (BodyFlags.Awake | BodyFlags.Active))
+            {
+                continue;
+            }
+
+            Vec3 travel = (body.LinearVelocity * fullDt) + (Gravity * halfDtSq);
+            _shapes.SyncBodySwept(_bodies, _tree, body.FirstShape, in travel);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void SyncAwakeBodies()
     {
@@ -1510,14 +1942,13 @@ public sealed class World : IDisposable
                 continue;
             }
 
-            BodyId bodyId = BodyId.FromIndex(slot);
-            ref BodyState body = ref _bodies.Slot(bodyId);
+            ref BodyState body = ref _bodies.SlotByIndex(slot);
             if (body.Type == BodyType.Static || (body.Flags & (BodyFlags.Awake | BodyFlags.Active)) != (BodyFlags.Awake | BodyFlags.Active))
             {
                 continue;
             }
 
-            _shapes.SyncBody(_bodies, _tree, bodyId);
+            _shapes.SyncBodyShapes(_bodies, _tree, body.FirstShape);
         }
     }
 
@@ -1984,7 +2415,7 @@ public sealed class World : IDisposable
 
     /// <summary>Runs one slice with the caller's callback surface: pre-solve on the first slice, post-solve on the last.</summary>
     private void StepSliceCallback<THandler, TContext>(
-        float h, int slice, int slices, bool emitPreSolve, bool emitPostSolve, THandler handler, ref TContext context)
+        float h, float fullDt, int slice, int slices, bool sweptCcd, bool emitPreSolve, bool emitPostSolve, THandler handler, ref TContext context)
         where THandler : IContactSolverCallbacks<Contact3D, Manifold3D, TContext>
         where TContext : allows ref struct
     {
@@ -1994,8 +2425,16 @@ public sealed class World : IDisposable
         bool pushPositions = (Flags & SolverFlags.PositionCorrection) != 0;
 
         DrainWakeTriggers();
-        _bodies.IntegrateVelocities(h, Gravity, AutoClearForces);
-        CollectSliceContacts();
+        if (WorkerThreads > 1 && _bodies.Count >= 256)
+        {
+            _bodies.IntegrateVelocitiesParallel(h, Gravity, AutoClearForces, WorkerThreads);
+        }
+        else
+        {
+            _bodies.IntegrateVelocities(h, Gravity, AutoClearForces);
+        }
+        bool syncBroadphase = !sweptCcd && slice == 0 && (!_broadphaseSynced || _bodies.HasExternalDynamicMove);
+        CollectSliceContacts(syncBroadphase, sweptCcd, slice, fullDt);
 
         Span<Contact3D> span = _contacts.AsSpan(0, _contactCount);
         if (solveVelocities)
@@ -2013,14 +2452,13 @@ public sealed class World : IDisposable
             }
 
             LastVelocitySweeps += velocitySweeps;
-            ContactSolver.SolveVelocityPass(_bodies, _shapes, span, velocitySweeps);
+            ContactSolver.SolveVelocityPass(_bodies, _shapes, span, velocitySweeps, _jobs, _contactJobState);
         }
 
-        JointSolver.SolveSpringPass(_bodies, _joints, h);
-
-        for (int iteration = 0; iteration < velocitySweeps; iteration++)
+        if (_joints.Count > 0)
         {
-            JointSolver.SolveVelocityPass(_bodies, _joints, h);
+            JointSolver.SolveSpringPass(_bodies, _joints, h);
+            JointSolver.SolveVelocity(_bodies, _joints, h, velocitySweeps, _jobs, _jointJobState);
         }
 
         if (emitPostSolve)
@@ -2037,7 +2475,16 @@ public sealed class World : IDisposable
             ContactSolver.SolvePositions(_bodies, span, positionSweeps);
         }
 
-        JointSolver.SolvePositionPass(_bodies, _joints);
+        if (_joints.Count > 0)
+        {
+            JointSolver.SolvePositionPass(_bodies, _joints);
+        }
+
+        if (!sweptCcd || slice == slices - 1)
+        {
+            SyncAwakeBodies();
+            _broadphaseSynced = true;
+        }
     }
 
     /// <summary>Records the tuning the pre-solve callback left behind, per shape pair, for the slices that follow it.</summary>
@@ -2188,53 +2635,46 @@ public sealed class World : IDisposable
     /// <summary>Diffs the confirmed contact sets into begin/stay/end events.</summary>
     private void PublishContactEvents()
     {
+        bool hasStepPairs = _stepPairCount > 0;
+        if (hasStepPairs)
+        {
+            if (_stepPairAlive.Length < _stepPairCount)
+            {
+                _stepPairAlive = new bool[Math.Max(_stepPairCount, InitialContactCapacity)];
+            }
+            else
+            {
+                Array.Clear(_stepPairAlive, 0, _stepPairCount);
+            }
+
+            PreparePreviousHashTable(_stepPairCount);
+            for (int j = 0; j < _stepPairCount; j++)
+            {
+                InsertPreviousHash(PackPairKey(_stepPairs[j].First, _stepPairs[j].Second), j);
+            }
+        }
+
         for (int i = 0; i < _contactCount; i++)
         {
-            if (!ContainsPair(_stepPairs, _stepPairCount, _contacts[i].ShapeA, _contacts[i].ShapeB))
+            int match = hasStepPairs ? FindPreviousHash(PackPairKey(_contacts[i].ShapeA, _contacts[i].ShapeB)) : -1;
+            if (match < 0)
             {
                 PushEvent(_contacts[i].ShapeA, _contacts[i].ShapeB, ContactEventType.Began);
             }
             else
             {
+                _stepPairAlive[match] = true;
                 PushEvent(_contacts[i].ShapeA, _contacts[i].ShapeB, ContactEventType.Stay);
             }
         }
 
         for (int j = 0; j < _stepPairCount; j++)
         {
-            if (!ContainsPair(_contacts, _contactCount, _stepPairs[j].First, _stepPairs[j].Second))
+            if (!_stepPairAlive[j])
             {
                 PushEvent(_stepPairs[j].First, _stepPairs[j].Second, ContactEventType.Ended);
             }
         }
-    }
-
-    /// <summary>Whether a shape pair names a contact in the set.</summary>
-    private static bool ContainsPair(Contact3D[] set, int count, ShapeId shapeA, ShapeId shapeB)
-    {
-        for (int i = 0; i < count; i++)
-        {
-            if (set[i].ShapeA == shapeA && set[i].ShapeB == shapeB)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /// <summary>Whether a shape pair names a pair in the set.</summary>
-    private static bool ContainsPair(BroadPair[] set, int count, ShapeId shapeA, ShapeId shapeB)
-    {
-        for (int i = 0; i < count; i++)
-        {
-            if (set[i].First == shapeA && set[i].Second == shapeB)
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /// <summary>Appends a pair event, growing the buffer on demand.</summary>

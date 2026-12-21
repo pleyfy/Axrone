@@ -16,9 +16,7 @@ using System.Threading.Tasks;
 /// The tree follows a single-writer discipline: mutations are expected from one
 /// worker thread at a time, while reads (<see cref="ISpatialReader{TUserData}"/>)
 /// take the gate but never invalidate an identity, a fat bound, or the tree
-/// shape. <see cref="Complete"/> closes the submission stream and
-/// <see cref="DrainAsync"/> awaits the queued work, so a caller never has to
-/// expose its own synchronization primitives.
+/// shape.
 /// </remarks>
 /// <typeparam name="TUserData">Payload type stored alongside each item identity.</typeparam>
 /// <typeparam name="TStrategy">
@@ -29,19 +27,12 @@ using System.Threading.Tasks;
 /// Traversal instrumentation sink; a struct for the same reason.
 /// </typeparam>
 public sealed partial class DynamicAabbTree<TUserData, TStrategy, TMetrics>
-    : ISpatialReader<TUserData>, ISpatialWriter<TUserData>, ISpatialLifecycle, IDisposable, IAsyncDisposable
+    : ISpatialReader<TUserData>, ISpatialWriter<TUserData>, IDisposable
     where TStrategy : struct, ISpatialPartitionStrategy
     where TMetrics : struct, ISpatialMetricsSink
 {
-    // Lifecycle states. The tree starts open, moves to completing when
-    // <see cref="Complete"/> is called while operations are in flight, and
-    // settles on complete (clean close) or faulted (the stream ended with an
-    // error). Disposed is terminal for the object itself.
     private const int LifecycleOpen = 0;
-    private const int LifecycleCompleting = 1;
-    private const int LifecycleComplete = 2;
-    private const int LifecycleFaulted = 3;
-    private const int LifecycleDisposed = 4;
+    private const int LifecycleDisposed = 1;
 
     /// <summary>
     /// Two node slots handled together, used where a structural change groups a
@@ -51,7 +42,6 @@ public sealed partial class DynamicAabbTree<TUserData, TStrategy, TMetrics>
 
     private CachePaddedState _state;
     private readonly Lock _gate;
-    private ExceptionDispatchInfo? _faultException;
     private Node[] _nodes;
     private TUserData?[] _userData;
     private int[] _itemToNode;
@@ -82,9 +72,9 @@ public sealed partial class DynamicAabbTree<TUserData, TStrategy, TMetrics>
         VelocityMultiplier = tuning.VelocityMultiplier;
         _gate = new Lock();
 
-        _nodes = GC.AllocateArray<Node>(capacity, pinned: true);
+        _nodes = new Node[capacity];
         _userData = new TUserData?[capacity / 2];
-        _itemToNode = GC.AllocateArray<int>(capacity / 2, pinned: true);
+        _itemToNode = new int[capacity / 2];
         InitializeFreeNodes(0, capacity);
         InitializeFreeItemSlots(0, capacity / 2);
     }
@@ -342,69 +332,11 @@ public sealed partial class DynamicAabbTree<TUserData, TStrategy, TMetrics>
     }
 
     /// <summary>
-    /// Closes the tree to further work, optionally recording the failure that
-    /// ended it. When operations are still in flight the tree moves to
-    /// completing and the last one out settles it on complete; a fault settles
-    /// it at once. Calling it from inside an operation on the same thread
-    /// deadlocks the gate, so the caller closes the stream between operations.
-    /// </summary>
-    /// <param name="error">The failure that ended the stream, or <see langword="null"/> when it ended cleanly.</param>
-    public void Complete(Exception? error = null)
-    {
-        _gate.Enter();
-        try
-        {
-            int state = Volatile.Read(ref _state._lifecycleState);
-            if (state == LifecycleComplete || state == LifecycleFaulted || state == LifecycleDisposed)
-            {
-                return;
-            }
-
-            if (error != null)
-            {
-                _faultException = ExceptionDispatchInfo.Capture(error);
-                Volatile.Write(ref _state._lifecycleState, LifecycleFaulted);
-            }
-            else if (Volatile.Read(ref _state._activeOperationCount) == 0)
-            {
-                Volatile.Write(ref _state._lifecycleState, LifecycleComplete);
-            }
-            else
-            {
-                Volatile.Write(ref _state._lifecycleState, LifecycleCompleting);
-            }
-        }
-        finally
-        {
-            _gate.Exit();
-        }
-    }
-
-    /// <summary>
-    /// Awaits every queued update. The wait spins while the tree is completing
-    /// and yields between checks, so it never blocks a worker thread; it
-    /// returns at once when the stream was never closed or already settled.
-    /// </summary>
-    /// <param name="cancellationToken">Token that abandons the wait; the queued work still runs.</param>
-    public async ValueTask DrainAsync(CancellationToken cancellationToken = default)
-    {
-        while (Volatile.Read(ref _state._lifecycleState) == LifecycleCompleting)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            await Task.Yield();
-        }
-    }
-
-    /// <summary>
-    /// Closes the tree, waits for the queued work and releases the gate. After
-    /// the call the object is disposed: further mutations throw
-    /// <see cref="ObjectDisposedException"/>.
+    /// Disposes the tree and releases its gate. After the call the object is
+    /// disposed: further mutations throw <see cref="ObjectDisposedException"/>.
     /// </summary>
     public void Dispose()
     {
-        Complete();
-        DrainAsync().AsTask().GetAwaiter().GetResult();
-
         _gate.Enter();
         try
         {
@@ -418,89 +350,30 @@ public sealed partial class DynamicAabbTree<TUserData, TStrategy, TMetrics>
         GC.SuppressFinalize(this);
     }
 
-    /// <summary>
-    /// Closes the tree, awaits the queued work and releases the gate. After
-    /// the call the object is disposed: further mutations throw
-    /// <see cref="ObjectDisposedException"/>.
-    /// </summary>
-    public async ValueTask DisposeAsync()
-    {
-        Complete();
-        await DrainAsync();
-
-        _gate.Enter();
-        try
-        {
-            Volatile.Write(ref _state._lifecycleState, LifecycleDisposed);
-        }
-        finally
-        {
-            _gate.Exit();
-        }
-
-        GC.SuppressFinalize(this);
-    }
-
-    /// <summary>
-    /// Registers an in-flight operation. The state is read once outside the gate
-    /// for the steady state and re-checked under it, so a tree that is closing
-    /// or closed rejects the operation without taking the lock in the common
-    /// case.
-    /// </summary>
     internal void EnterOperation()
     {
-        int state = Volatile.Read(ref _state._lifecycleState);
-        if (state != LifecycleOpen)
-        {
-            ThrowForState(state);
-        }
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _state._lifecycleState) != LifecycleOpen, this);
 
         _gate.Enter();
-        int currentState = Volatile.Read(ref _state._lifecycleState);
-        if (currentState != LifecycleOpen)
+        if (Volatile.Read(ref _state._lifecycleState) != LifecycleOpen)
         {
             _gate.Exit();
-            ThrowForState(currentState);
+            ObjectDisposedException.ThrowIf(true, this);
         }
 
         Volatile.Write(ref _state._activeOperationCount, Volatile.Read(ref _state._activeOperationCount) + 1);
     }
 
-    /// <summary>
-    /// Releases an in-flight operation. The last one out of a completing tree
-    /// settles it on complete, which is what <see cref="DrainAsync"/> waits for.
-    /// </summary>
     internal void ExitOperation()
     {
         _gate.Enter();
         try
         {
-            int remaining = Volatile.Read(ref _state._activeOperationCount) - 1;
-            Volatile.Write(ref _state._activeOperationCount, remaining);
-            if (remaining == 0 && Volatile.Read(ref _state._lifecycleState) == LifecycleCompleting)
-            {
-                Volatile.Write(ref _state._lifecycleState, LifecycleComplete);
-            }
+            Volatile.Write(ref _state._activeOperationCount, Volatile.Read(ref _state._activeOperationCount) - 1);
         }
         finally
         {
             _gate.Exit();
-        }
-    }
-
-    /// <summary>Maps a non-open lifecycle state onto the exception it implies.</summary>
-    /// <param name="state">The observed lifecycle state.</param>
-    private void ThrowForState(int state)
-    {
-        switch (state)
-        {
-            case LifecycleFaulted:
-                _faultException?.Throw();
-                throw new InvalidOperationException("The tree has faulted.");
-            case LifecycleDisposed:
-                throw new ObjectDisposedException(nameof(DynamicAabbTree<TUserData, TStrategy, TMetrics>));
-            default:
-                throw new InvalidOperationException("The tree is closed.");
         }
     }
 
@@ -807,7 +680,7 @@ public sealed partial class DynamicAabbTree<TUserData, TStrategy, TMetrics>
 
         int oldCapacity = _nodes.Length;
         int newCapacity = oldCapacity * 2;
-        Node[] newNodes = GC.AllocateArray<Node>(newCapacity, pinned: true);
+        Node[] newNodes = new Node[newCapacity];
         Array.Copy(_nodes, newNodes, oldCapacity);
         _nodes = newNodes;
         InitializeFreeNodes(oldCapacity, newCapacity);
@@ -827,8 +700,8 @@ public sealed partial class DynamicAabbTree<TUserData, TStrategy, TMetrics>
 
         int oldCapacity = _itemToNode.Length;
         int newCapacity = oldCapacity * 2;
-        TUserData?[] newUserData = GC.AllocateArray<TUserData?>(newCapacity, pinned: true);
-        int[] newItemToNode = GC.AllocateArray<int>(newCapacity, pinned: true);
+        TUserData?[] newUserData = new TUserData?[newCapacity];
+        int[] newItemToNode = new int[newCapacity];
         Array.Copy(_userData, newUserData, oldCapacity);
         Array.Copy(_itemToNode, newItemToNode, oldCapacity);
         _userData = newUserData;

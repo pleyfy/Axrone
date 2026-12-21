@@ -11,21 +11,18 @@ public static class FastMath
     /// </summary>
     private const float DegenerateVectorLengthSq = AnimationConstants.SoaEpsilon * AnimationConstants.SoaEpsilon;
 
-    /// <summary>Clamps to the unit interval.</summary>
+    /// <summary>Clamps to the unit interval; NaN maps to zero.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Clamp01(float value)
     {
-        if (value < 0.0f)
+        // Written so NaN fails the first test and becomes 0 instead of
+        // propagating into poses through Lerp/Slerp.
+        if (!(value > 0.0f))
         {
             return 0.0f;
         }
 
-        if (value > 1.0f)
-        {
-            return 1.0f;
-        }
-
-        return value;
+        return value > 1.0f ? 1.0f : value;
     }
 
     /// <summary>Zero-safe normalization; degenerate Quats become identity.</summary>
@@ -38,8 +35,7 @@ public static class FastMath
             return Quat.Identity;
         }
 
-        float invLen = 1.0f / MathF.Sqrt(lenSq);
-        return new Quat(q.X * invLen, q.Y * invLen, q.Z * invLen, q.W * invLen);
+        return Quat.Normalize(q);
     }
 
     /// <summary>
@@ -78,42 +74,12 @@ public static class FastMath
         return new Vec3(v.X * scalarInvLen, v.Y * scalarInvLen, v.Z * scalarInvLen);
     }
 
-    /// <summary>Spherical interpolation with antipodal fix and linear fallback.</summary>
+    /// <summary>
+    /// Spherical interpolation with antipodal fix and linear fallback. The
+    /// implementation and its error budget live in <see cref="Quat.SlerpFast"/>.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public static Quat Slerp(in Quat q1, in Quat q2, float t)
-    {
-        t = Math.Clamp(t, 0.0f, 1.0f);
-        float cosTheta = (q1.X * q2.X) + (q1.Y * q2.Y) + (q1.Z * q2.Z) + (q1.W * q2.W);
-        Quat target = q2;
-
-        if (cosTheta < 0.0f)
-        {
-            cosTheta = -cosTheta;
-            target = new Quat(-target.X, -target.Y, -target.Z, -target.W);
-        }
-
-        if (cosTheta > AnimationConstants.SlerpLinearThreshold)
-        {
-            return Normalize(new Quat(
-                q1.X + (t * (target.X - q1.X)),
-                q1.Y + (t * (target.Y - q1.Y)),
-                q1.Z + (t * (target.Z - q1.Z)),
-                q1.W + (t * (target.W - q1.W))));
-        }
-
-        float angle = MathF.Acos(cosTheta);
-        float sinAngle = MathF.Sin(angle);
-        float invSinAngle = 1.0f / sinAngle;
-
-        float w1 = MathF.Sin((1.0f - t) * angle) * invSinAngle;
-        float w2 = MathF.Sin(t * angle) * invSinAngle;
-
-        return new Quat(
-            (w1 * q1.X) + (w2 * target.X),
-            (w1 * q1.Y) + (w2 * target.Y),
-            (w1 * q1.Z) + (w2 * target.Z),
-            (w1 * q1.W) + (w2 * target.W));
-    }
+    public static Quat Slerp(in Quat q1, in Quat q2, float t) => Quat.SlerpFast(q1, q2, t);
 
     /// <summary>Shortest-arc rotation from one direction to another.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -260,21 +226,11 @@ public static class FastMath
 
     /// <summary>Hamilton product.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public static Quat Multiply(in Quat a, in Quat b)
-    {
-        return new Quat(
-            (a.W * b.X) + (a.X * b.W) + (a.Y * b.Z) - (a.Z * b.Y),
-            (a.W * b.Y) - (a.X * b.Z) + (a.Y * b.W) + (a.Z * b.X),
-            (a.W * b.Z) + (a.X * b.Y) - (a.Y * b.X) + (a.Z * b.W),
-            (a.W * b.W) - (a.X * b.X) - (a.Y * b.Y) - (a.Z * b.Z));
-    }
+    public static Quat Multiply(in Quat a, in Quat b) => a * b;
 
     /// <summary>Conjugate (unit-Quat inverse).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public static Quat Invert(in Quat q)
-    {
-        return new Quat(-q.X, -q.Y, -q.Z, q.W);
-    }
+    public static Quat Invert(in Quat q) => q.Conjugate();
 
     /// <summary>
     /// Zero-safe general inverse: unit inputs match <see cref="Invert"/> bit-for-bit
@@ -290,8 +246,7 @@ public static class FastMath
             return Quat.Identity;
         }
 
-        float inv = 1.0f / lenSq;
-        return new Quat(-q.X * inv, -q.Y * inv, -q.Z * inv, q.W * inv);
+        return Quat.Inverse<ReturnIdentityPolicy>(q);
     }
 
     /// <summary>
@@ -352,68 +307,21 @@ public static class FastMath
     }
 
     /// <summary>
-    /// Vector lerp with tiered width selection through the SIMD runtime, so forced-scalar
-    /// test overrides apply here too.
+    /// Vector lerp through the shared SIMD driver, so forced-scalar test
+    /// overrides apply here too. Bit-identical to the previous inline
+    /// 256/128-bit ladder: both evaluate <c>from + (alpha * (to - from))</c>
+    /// as a separate multiply-add.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static void VectorizedLerp(ReadOnlySpan<float> from, ReadOnlySpan<float> to, float alpha, Span<float> destination)
-    {
-        nuint length = (nuint)destination.Length;
-        nuint i = 0;
+        => SimdFloat32.VectorLerp(from, to, alpha, destination);
 
-        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && length >= (nuint)Vector256<float>.Count)
-        {
-            Vector256<float> vAlpha = Vector256.Create(alpha);
-            nuint simdBias = length - (length % (nuint)Vector256<float>.Count);
-
-            ref float rFrom = ref MemoryMarshal.GetReference(from);
-            ref float rTo = ref MemoryMarshal.GetReference(to);
-            ref float rDst = ref MemoryMarshal.GetReference(destination);
-
-            for (; i < simdBias; i += (nuint)Vector256<float>.Count)
-            {
-                Vector256<float> v0 = Vector256.LoadUnsafe(ref rFrom, i);
-                Vector256<float> v1 = Vector256.LoadUnsafe(ref rTo, i);
-                Vector256<float> res = v0 + (vAlpha * (v1 - v0));
-                res.StoreUnsafe(ref rDst, i);
-            }
-        }
-        else if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && length >= (nuint)Vector128<float>.Count)
-        {
-            Vector128<float> vAlpha = Vector128.Create(alpha);
-            nuint simdBias = length - (length % (nuint)Vector128<float>.Count);
-
-            ref float rFrom = ref MemoryMarshal.GetReference(from);
-            ref float rTo = ref MemoryMarshal.GetReference(to);
-            ref float rDst = ref MemoryMarshal.GetReference(destination);
-
-            for (; i < simdBias; i += (nuint)Vector128<float>.Count)
-            {
-                Vector128<float> v0 = Vector128.LoadUnsafe(ref rFrom, i);
-                Vector128<float> v1 = Vector128.LoadUnsafe(ref rTo, i);
-                Vector128<float> res = v0 + (vAlpha * (v1 - v0));
-                res.StoreUnsafe(ref rDst, i);
-            }
-        }
-
-        for (; i < length; i++)
-        {
-            destination[(int)i] = from[(int)i] + (alpha * (to[(int)i] - from[(int)i]));
-        }
-    }
-
-    /// <summary>Row-major 4x4 product.</summary>
+    /// <summary>Row-major 4x4 product via the SIMD/FMA path in <see cref="Mat4"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void MultiplyMatrix4x4(ReadOnlySpan<float> a, ReadOnlySpan<float> b, Span<float> dest)
     {
-        for (int r = 0; r < 4; r++)
-        {
-            int r4 = r * 4;
-            float a0 = a[r4], a1 = a[r4 + 1], a2 = a[r4 + 2], a3 = a[r4 + 3];
-            dest[r4] = (a0 * b[0]) + (a1 * b[4]) + (a2 * b[8]) + (a3 * b[12]);
-            dest[r4 + 1] = (a0 * b[1]) + (a1 * b[5]) + (a2 * b[9]) + (a3 * b[13]);
-            dest[r4 + 2] = (a0 * b[2]) + (a1 * b[6]) + (a2 * b[10]) + (a3 * b[14]);
-            dest[r4 + 3] = (a0 * b[3]) + (a1 * b[7]) + (a2 * b[11]) + (a3 * b[15]);
-        }
+        Mat4 left = MemoryMarshal.Cast<float, Mat4>(a)[0];
+        Mat4 right = MemoryMarshal.Cast<float, Mat4>(b)[0];
+        MemoryMarshal.Cast<float, Mat4>(dest)[0] = Mat4.Multiply(left, right);
     }
 }

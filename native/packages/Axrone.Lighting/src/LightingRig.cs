@@ -13,7 +13,7 @@ public static partial class RigBuilderExtensions
 }
 
 /// <summary>Light collection container with versioned reads.</summary>
-public sealed class LightingRig : ILightSourceReader, ILightSourceWriter, IDisposable, IAsyncDisposable
+public sealed class LightingRig : ILightSourceReader, ILightSourceWriter, IDisposable
 {
     private static ulong _globalRigSequence;
 
@@ -32,7 +32,6 @@ public sealed class LightingRig : ILightSourceReader, ILightSourceWriter, IDispo
 
     private readonly Lock _mutationLock = new();
     private readonly LightStorageTable _storage = new(64);
-    private readonly TaskCompletionSource _drainCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private ControlTopology _control;
     private ulong _lightSequence;
@@ -226,13 +225,7 @@ public sealed class LightingRig : ILightSourceReader, ILightSourceWriter, IDispo
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void ReleaseReader()
     {
-        if (Interlocked.Decrement(ref _control.ActiveReaders) == 0)
-        {
-            if (Volatile.Read(ref _control.DrainState) == 1)
-            {
-                _drainCompletion.TrySetResult();
-            }
-        }
+        Interlocked.Decrement(ref _control.ActiveReaders);
     }
 
     /// <summary>Snapshots dense storage into a target.</summary>
@@ -244,42 +237,6 @@ public sealed class LightingRig : ILightSourceReader, ILightSourceWriter, IDispo
         }
     }
 
-    /// <summary>Starts the drain.</summary>
-    public void Complete(Exception? error = null)
-    {
-        lock (_mutationLock)
-        {
-            if (Volatile.Read(ref _control.DrainState) == 0)
-            {
-                Volatile.Write(ref _control.DrainState, 1);
-                if (Volatile.Read(ref _control.ActiveReaders) == 0)
-                {
-                    if (error != null)
-                    {
-                        _drainCompletion.TrySetException(error);
-                    }
-                    else
-                    {
-                        _drainCompletion.TrySetResult();
-                    }
-                }
-            }
-        }
-    }
-
-    /// <summary>Drains and clears the rig.</summary>
-    public async ValueTask DrainAsync(CancellationToken cancellationToken = default)
-    {
-        Complete();
-        await _drainCompletion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-
-        lock (_mutationLock)
-        {
-            Volatile.Write(ref _control.DrainState, 2);
-            _storage.Clear();
-        }
-    }
-
     /// <inheritdoc/>
     public void Dispose()
     {
@@ -288,16 +245,8 @@ public sealed class LightingRig : ILightSourceReader, ILightSourceWriter, IDispo
             if (Volatile.Read(ref _control.DrainState) != 2)
             {
                 Volatile.Write(ref _control.DrainState, 2);
-                _drainCompletion.TrySetResult();
                 _storage.Clear();
             }
         }
-    }
-
-    /// <inheritdoc/>
-    public ValueTask DisposeAsync()
-    {
-        Dispose();
-        return ValueTask.CompletedTask;
     }
 }

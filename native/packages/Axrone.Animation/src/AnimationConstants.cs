@@ -74,8 +74,8 @@ public static class AnimationConstants
     public const int MaxStackScratchBones = 256;
 
     /// <summary>
-    /// Blend child count at or below which evaluation scratch lives on the stack.
-    /// Larger fan-outs rent from the pool.
+    /// Blend child count at or below which evaluation scratch lives on the stack. Larger fan-outs
+    /// reuse a per-node cached array, so steady-state evaluation allocates nothing either way.
     /// </summary>
     public const int MaxStackScratchFrames = 64;
 }

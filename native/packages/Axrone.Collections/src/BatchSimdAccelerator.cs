@@ -2,6 +2,7 @@ namespace Axrone.Collections;
 
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using Axrone.Simd;
 
 /// <summary>
 /// Hardware accelerator executing cascading SIMD sequence validation across
@@ -32,7 +33,7 @@ internal static unsafe class BatchSimdAccelerator
         Thread.MemoryBarrier();
 
         // Cascade 1: 512-bit SIMD (AVX10 / AVX-512)
-        if (Vector512.IsHardwareAccelerated && limit >= 8)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector512HardwareAccelerated) && Vector512.IsHardwareAccelerated && limit >= 8)
         {
             Vector512<ulong> step = Vector512.Create(0UL, 1, 2, 3, 4, 5, 6, 7);
             nuint vecLimit = limit & ~(nuint)7;
@@ -48,7 +49,7 @@ internal static unsafe class BatchSimdAccelerator
         }
 
         // Cascade 2: 256-bit SIMD (AVX2)
-        if (Vector256.IsHardwareAccelerated && (limit - i) >= 4)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector256HardwareAccelerated) && Vector256.IsHardwareAccelerated && (limit - i) >= 4)
         {
             Vector256<ulong> step = Vector256.Create(0UL, 1, 2, 3);
             nuint vecLimit = i + ((limit - i) & ~(nuint)3);
@@ -64,7 +65,7 @@ internal static unsafe class BatchSimdAccelerator
         }
 
         // Cascade 3: 128-bit SIMD (ARM64 AdvSIMD / SSE2)
-        if (Vector128.IsHardwareAccelerated && (limit - i) >= 2)
+        if (SimdRuntime.IsSupported(SimdFeature.Vector128HardwareAccelerated) && Vector128.IsHardwareAccelerated && (limit - i) >= 2)
         {
             Vector128<ulong> step = Vector128.Create(0UL, 1);
             nuint vecLimit = i + ((limit - i) & ~(nuint)1);
